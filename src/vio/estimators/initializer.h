@@ -15,6 +15,10 @@
  * frame (point positions, velocity, gravity) with the gravity-magnitude constraint is solved from the rays and the
  * preintegrated IMU, then refined by maximum likelihood; its covariance is recovered and inflated. The rays work
  * anywhere on the sphere. Papers: doc/references.md.
+ *
+ * Several cameras (use_stereo): a camera-0 feature matched in camera k adds the ray of camera k,
+ * p_Ck = R_C0toCk (R_ItoC p_I + p_IinC) + p_C0inCk, to the moving start. The known baseline makes the points metric,
+ * so the moving start does not wait for rotation, and a platform that is still all along starts at rest at once.
  */
 
 #pragma once
@@ -42,6 +46,10 @@ struct InitializerOptions {
                                                 // needs translation)
   int max_features = 50;                  // Tracker feature target while initializing (a moving start needs 75 % of
                                           // it as tracks in the window)
+  bool use_stereo = false;                // Several cameras: the matches of the camera-0 features in the other cameras
+                                          // join the start. The baseline between the cameras gives the depth at once:
+                                          // a still platform starts without waiting for the jerk, and a moving start
+                                          // needs no rotation
 
   // Moving start
   int refine_max_iterations = 50;         // Maximum-likelihood refinement iterations (0: no refinement)
@@ -114,12 +122,19 @@ class Initializer {
    * @param rig Camera-IMU extrinsics
    * @param imu_noise IMU noise densities
    * @param gravity_magnitude [m/s^2]
+   * @param other_cameras Cameras 1, 2, ... of the rig (rig.cameras: their poses); used with options.use_stereo
    */
   Initializer(const InitializerOptions& options, const Camera& camera, const Rig& rig, const ImuNoise& imu_noise,
-              double gravity_magnitude);
+              double gravity_magnitude, const std::vector<Camera>& other_cameras = {});
 
   void AddImu(const ImuSample& sample);
-  void AddImage(Timestamp timestamp, const std::vector<PixelObservation>& observations);
+
+  // R_{I(to) <- I(from)} using the startup gyro-bias prior, when both exposure times are bracketed.
+  std::optional<Eigen::Matrix3d> ExposureRotation(Timestamp from, Timestamp to) const;
+  // Tracked features of camera 0; with options.use_stereo each may be followed by its matches in the other cameras
+  // Optional exposure offsets in seconds from timestamp: camera 0 sensors 0 and 1, then cameras 1, 2, ...
+  void AddImage(Timestamp timestamp, const std::vector<PixelObservation>& observations,
+                const std::vector<double>& exposure_offsets = {});
 
   // Try to initialize with the data buffered so far
   InitializerResult TryInitialize();
@@ -128,14 +143,18 @@ class Initializer {
   struct Track {
     std::vector<double> times;              // Observation times [s]
     std::vector<Eigen::Vector2d> pixels;    // Pixel coordinates
-    std::vector<Eigen::Vector3d> bearings;  // Unit rays in the camera frame
+    std::vector<Eigen::Vector3d> bearings;  // Unit rays in the frame of the measuring camera
+    std::vector<int> cameras;               // Measuring camera
   };
 
-  bool StartAtRest(InitializerResult& result) const;
+  // jerk: the newer half of the window must be excited (false: the platform is still all along)
+  bool StartAtRest(InitializerResult& result, bool jerk) const;
   bool StartMoving(InitializerResult& result);
 
   // Remove track measurements at or before t and drop empty tracks
   void DropMeasurementsUpTo(double t);
+  double ExposureTime(const Track& track, size_t i) const;
+  bool TrimImu(double oldest_frame);
 
   // Newest observation time over all tracks (-1 when there is none)
   double NewestImageTime() const;
@@ -145,13 +164,17 @@ class Initializer {
   void MeanTrackMotion(std::optional<double> before, std::optional<double> after, double* mean, int* count) const;
 
   InitializerOptions options_;
-  Camera camera_;
-  Eigen::Matrix3d R_ItoC_;
-  Eigen::Vector3d p_IinC_;
+  // Camera k seen from the IMU, p_Ck = R_ItoC_[k] p_I + p_IinC_[k]: camera 0, and with use_stereo the cameras 1, 2, ...
+  std::vector<Camera> cameras_;
+  std::vector<Eigen::Matrix3d> R_ItoC_;
+  std::vector<Eigen::Vector3d> p_IinC_;
   ImuNoise imu_noise_;
   double gravity_magnitude_;
   std::vector<ImuSample> imu_;    // IMU buffer
   std::map<int, Track> tracks_;   // Feature tracks by id
+  std::map<Timestamp, std::vector<double>> exposure_offsets_;  // Only frames with asynchronous exposures
+  double earliest_offset_ = 0.0;
+  double latest_offset_ = 0.0;
 };
 
 }  // namespace vio

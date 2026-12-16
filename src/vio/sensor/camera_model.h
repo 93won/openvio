@@ -40,13 +40,15 @@ enum class CameraModelId {
   kEquirectangular = 0,
   kPinholeRadtan = 1,
   kFisheyeEquidistant = 2,
+  kOmnidirectionalRadtan = 3,
 };
 
 // Every model, as ON_CAMERA_MODEL(ModelStruct); the dispatch functions expand it into a switch
-#define ALL_CAMERA_MODELS                      \
-  ON_CAMERA_MODEL(EquirectangularCameraModel) \
-  ON_CAMERA_MODEL(PinholeRadtanCameraModel)   \
-  ON_CAMERA_MODEL(FisheyeEquidistantCameraModel)
+#define ALL_CAMERA_MODELS                         \
+  ON_CAMERA_MODEL(EquirectangularCameraModel)    \
+  ON_CAMERA_MODEL(PinholeRadtanCameraModel)      \
+  ON_CAMERA_MODEL(FisheyeEquidistantCameraModel) \
+  ON_CAMERA_MODEL(OmnidirectionalRadtanCameraModel)
 
 // Base of every camera model
 template <typename CameraModel>

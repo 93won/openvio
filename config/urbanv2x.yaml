@@ -1,0 +1,209 @@
+%YAML:1.0
+---
+# UrbanV2X (car): seven cameras around the car + IMU + GPS receiver. Camera 0 is the front-left camera (cam2 of the
+# dataset), camera 1 the front-right camera (cam1, its stereo partner), then clockwise: camera 2 right-front (cam4),
+# camera 3 right-back (cam0), camera 4 rear (cam6), camera 5 left-back (cam5), camera 6 left-front (cam3). Cameras 2
+# to 6 track their own features (no camera before them sees their optical axis); camera 1 only gets the matches of
+# camera 0. The camera and rig values are the dataset's calibration (sequence hkstp_s_01), printed by
+# scripts/python/prepare_urbanv2x.py --print_config; the images are prepared at a quarter of the width and height
+# (2200 x 1740 -> 550 x 435): fx' = fx / 4, cx' = (cx + 0.5) / 4 - 0.5, the same for y, distortion unchanged.
+# Every method value below (feature_tracker, landmark_tracker, initializer, estimator) is that of
+# config/euroc_stereo.yaml, except initializer.use_stereo (the car stands at the start, and drives straight) and
+# estimator.camera_extrinsic_rotation_sigma (the calibrated rotation between the front cameras is not exact); the
+# dataset gives no IMU noise, so the imu noise is that of config/euroc_stereo.yaml too.
+
+camera:
+  model: PINHOLE_RADTAN
+  width: 550
+  height: 435
+  params: [290.76228020644925, 290.52129517052316, 275.9411914442123, 212.7777635226476, -0.09012964212188246, 0.1001954512581897, -0.00023028608185322104, -0.00015148680171757158]   # fx fy cx cy k1 k2 p1 p2 (camera-intrinsics_cam2.yaml at a quarter of the size)
+  polar_exclusion_ratio: 0.0    # image-height fraction excluded at the top and at the bottom
+  border_margin: 20             # margin at the image edges [px]
+  mask_rectangles:              # excluded regions [x0, x1, y0, y1] as image fractions
+    - [0.0, 1.0, 0.85, 1.0]     # the hood of the car (measured: its edge reaches 0.865 of the height)
+
+camera1:
+  model: PINHOLE_RADTAN
+  width: 550
+  height: 435
+  params: [289.89363369134117, 289.753494580643, 275.17268639689445, 208.22953295874237, -0.08713988916475596, 0.08878923854484036, -0.0003451656929735899, 0.0003909459510822673]   # camera-intrinsics_cam1.yaml
+  polar_exclusion_ratio: 0.0
+  border_margin: 20
+  mask_rectangles:
+    - [0.0, 1.0, 0.83, 1.0]     # the hood of the car (measured: 0.845 of the height)
+
+camera2:
+  model: PINHOLE_RADTAN
+  width: 550
+  height: 435
+  params: [290.73982520622576, 290.66155229407786, 276.5180826701616, 210.58374559333168, -0.08642998047345563, 0.0830579423736456, 8.120007195635934e-05, 9.434341114025918e-05]   # camera-intrinsics_cam4.yaml
+  polar_exclusion_ratio: 0.0
+  border_margin: 20
+  mask_rectangles: []
+
+camera3:
+  model: PINHOLE_RADTAN
+  width: 550
+  height: 435
+  params: [290.32216985674245, 290.2070613410966, 273.9664452150456, 210.97080977280126, -0.08525571221250708, 0.08000933267728375, -6.627609959634862e-05, -0.00010983515710569272]   # camera-intrinsics_cam0.yaml
+  polar_exclusion_ratio: 0.0
+  border_margin: 20
+  mask_rectangles: []
+
+camera4:
+  model: PINHOLE_RADTAN
+  width: 550
+  height: 435
+  params: [290.93562809337055, 290.9123569485705, 271.16662834501113, 214.1576193708183, -0.08386765552909899, 0.0824993662179734, -0.00030565970261017036, 0.0002040277102143314]   # camera-intrinsics_cam6.yaml
+  polar_exclusion_ratio: 0.0
+  border_margin: 20
+  mask_rectangles:
+    - [0.0, 1.0, 0.92, 1.0]     # the rear of the car (measured: 0.93 of the height)
+
+camera5:
+  model: PINHOLE_RADTAN
+  width: 550
+  height: 435
+  params: [291.174349351061, 291.1136178074302, 270.82596400767426, 220.04756229176658, -0.08556909309799818, 0.08442243832267385, -4.2875299288343124e-05, 0.00017990373448148814]   # camera-intrinsics_cam5.yaml
+  polar_exclusion_ratio: 0.0
+  border_margin: 20
+  mask_rectangles: []
+
+camera6:
+  model: PINHOLE_RADTAN
+  width: 550
+  height: 435
+  params: [291.67212317224516, 291.6369201420397, 277.44344529425985, 209.67127861547564, -0.08843097913292135, 0.09013362618893428, 6.50752341213343e-05, -1.8440402086303512e-05]   # camera-intrinsics_cam3.yaml
+  polar_exclusion_ratio: 0.0
+  border_margin: 20
+  mask_rectangles: []
+
+imu:
+  gyro_noise: 1.6968e-04        # white noise [rad/s/sqrt(Hz)] (config/euroc_stereo.yaml; the dataset gives none)
+  accel_noise: 2.0e-3           # white noise [m/s^2/sqrt(Hz)]
+  gyro_walk: 1.9393e-05         # bias random walk [rad/s^2/sqrt(Hz)]
+  accel_walk: 3.0e-3            # bias random walk [m/s^3/sqrt(Hz)]
+  gravity_magnitude: 9.7878     # [m/s^2]; WGS 84 normal gravity at the latitude of the site (22.42 deg)
+
+rig:
+  # camera to IMU: p_imu = R p_camera + t. The IMU frame is that of the IMU measurements (x right, y forward, z up).
+  # The calibration maps IMU to camera (extrinsics_cam<n>_imu.yaml, T_cam_imu): imu_from_camera<k> = T_cam_imu^-1
+  imu_from_camera:
+    - [0.9998132861, 0.0021764973, -0.0192004123, -0.1734191235]
+    - [0.0191794803, 0.0092615223, 0.9997731601, 0.7984891054]
+    - [0.0023538286, -0.9999547425, 0.0092180489, -0.1240297713]
+    - [0, 0, 0, 1]
+  imu_from_camera1:
+    - [0.9998445985, 0.0121943635, -0.0127309234, 0.1249629926]
+    - [0.0126820051, 0.0040805205, 0.9999112541, 0.7875035415]
+    - [0.0122452301, -0.9999173200, 0.0039252374, -0.1165718750]
+    - [0, 0, 0, 1]
+  imu_from_camera2:
+    - [0.5128022209, 0.0041348095, 0.8584968175, 0.3623225924]
+    - [-0.8578780580, -0.0357956327, 0.5126050237, 0.3585175395]
+    - [0.0328499609, -0.9993505771, -0.0148089176, -0.0498873863]
+    - [0, 0, 0, 1]
+  imu_from_camera3:
+    - [-0.4768982179, -0.0048863808, 0.8789449431, 0.4850022911]
+    - [-0.8787359193, 0.0251548356, -0.4766449606, -0.3749253400]
+    - [-0.0197806468, -0.9996716248, -0.0162901345, -0.1262708964]
+    - [0, 0, 0, 1]
+  imu_from_camera4:
+    - [-0.9997875062, 0.0049800599, 0.0200035350, 0.0740803972]
+    - [-0.0200036721, 0.0000222887, -0.9997999063, -0.7909619646]
+    - [-0.0049795093, -0.9999875992, 0.0000773355, -0.1328381734]
+    - [0, 0, 0, 1]
+  imu_from_camera5:
+    - [-0.5172332053, -0.0277026843, -0.8553960326, -0.4800581155]
+    - [0.8555714111, 0.0085100512, -0.5176148564, -0.3946729362]
+    - [0.0216187850, -0.9995799819, 0.0192999436, -0.1147221425]
+    - [0, 0, 0, 1]
+  imu_from_camera6:
+    - [0.4754711818, -0.0060350527, -0.8797105964, -0.4984541188]
+    - [0.8797030845, -0.0047467742, 0.4754996859, 0.4428635207]
+    - [-0.0070454532, -0.9999705227, 0.0030521002, -0.1188273976]
+    - [0, 0, 0, 1]
+  clock_offset: 0.0             # t_imu = t_camera + clock_offset [s]; prepare_urbanv2x.py writes the image times on the IMU clock (it adds the calibration's camera-IMU time shift of camera 0)
+
+feature_tracker:
+  max_features: 200             # feature target after the initialization (of every tracking camera)
+  quality_level: 0.01           # corner quality relative to the best corner
+  min_distance: 20.0            # minimum distance between features [px]
+  grid_cols: 12
+  grid_rows: 8
+  max_features_per_cell: 10     # longest tracks kept per cell
+  min_features_per_cell: 3      # k > 0: the cap per cell shares the feature target over the occupied cells, between k and max_features_per_cell
+  window_size: 21               # optical flow window [px] (also the match into another camera)
+  max_pyramid_level: 3
+  max_iterations: 30
+  epsilon: 0.01
+  max_forward_backward_error: 0.5   # track back to the previous image (and from the other camera back); drop points that miss by more [px] (0: off)
+  gain_compensation: 1          # 1: scale the previous image by the brightness ratio of the two images before the optical flow
+  rotation_iterations: 1000     # robust rotation check: samples of three rays
+  rotation_threshold_deg: 10.0  # robust rotation check: inlier angle [deg]
+  remove_light_clusters: 0
+  cluster_std_ratio: 0.25
+  cluster_min_intensity: 250    # > 0: only clusters whose features mostly see this intensity in their window (lights) are removed
+  stereo_max_epipolar_error: 2.0    # a match in another camera may leave the epipolar plane of the feature's ray by this much [px]
+
+landmark_tracker:
+  search_radius: 10.0           # search radius around the predicted pixel on the tangent plane [px at the image center scale]
+  min_ncc: 0.8                  # minimum normalized cross-correlation of the stored tangent-plane patch
+  patch_half_size: 12           # half size of the stored patch [px]
+  loss_reasons: 42              # search a landmark after the tracker lost it by (bit mask): 1 not found, 2 masked, 4 rotation outlier, 8 grid cap, 16 light cluster, 32 image border
+
+initializer:
+  window_time: 2.0              # seconds of data used by the initializer
+  excitation_accel_std: 1.5     # accel sample std separating still / excited [m/s^2]
+  max_still_disparity: 22.0     # mean pixel disparity separating still / moving [px]
+  rotation_compensated_disparity: 0   # 1: the disparity is measured after turning the first ray by the gyro (only translation counts as moving)
+  max_features: 50              # tracker feature target while initializing
+  use_stereo: 1                 # 1: the matches of the camera-0 features in the other cameras join the start; their baseline gives the depth, so a still car starts at once and a moving start needs no rotation
+  refine_max_iterations: 50     # maximum-likelihood refinement iterations (0: no refinement)
+  num_poses: 6                  # poses spread over the window
+  min_rotation_deg: 10.0        # minimum summed gyro rotation over the window [deg]
+  covariance_scale_orientation: 10  # scale of the recovered state's covariance
+  covariance_scale_velocity: 1
+  covariance_scale_gyro_bias: 10
+  covariance_scale_accel_bias: 9
+  min_covariance_rcond: 1.0e-12     # covariance recovery threshold
+  gyro_bias_prior: [0.0, 0.0, 0.0]    # gyro bias linearization point
+  accel_bias_prior: [0.0, 0.0, 0.0]   # accel bias linearization point
+  pixel_sigma: 1.0              # pixel noise [px]
+  rest_accel_bias_sigma: 0.03   # sigma of the accel bias along gravity measured from a start at rest to the initialization [m/s^2] (0: off)
+
+estimator:
+  max_clones: 20                # window size
+  max_landmarks: 150            # full-window tracks kept as landmarks in the state (0: none)
+  landmark_max_linearity: 0.0   # a long track becomes a landmark only when its linearity index 4 sigma_d / d is at most this (0: no limit)
+  landmark_relinearize_ratio: 0.3   # remove a landmark when |rho/rho_first - 1| * rho^2/mean(rho^2) exceeds this (0: never)
+  landmark_max_gate_rejections: 2   # consecutive gate rejections that remove a landmark (others skip the measurement)
+  landmark_dormant_time: 5.0    # a landmark whose track is lost stays in the state this long and is searched again at its predicted pixel [s] (0: off)
+  pixel_sigma: 1.0              # pixel noise [px]
+  imu_time_exposures: 1         # use each camera's exposure on the IMU clock
+  time_offset_sigma: 0.02       # prior sigma of the camera time offset estimated online [s] (0: fixed)
+  time_offset_walk: 0.0         # random walk of the time offset [s/sqrt(s)]
+  extrinsic_rotation_sigma: 0.0087    # prior sigma of the camera-IMU rotation estimated online [rad] (0 with the next: fixed)
+  extrinsic_translation_sigma: 0.01   # prior sigma of the camera-IMU translation estimated online [m]
+  camera_param_sigma: 0.0       # the pinhole model has no online parameters
+  camera_extrinsic_rotation_sigma: 0.0087   # cameras 1, 2, ...: prior sigma of the rotation from camera 0 estimated online [rad] (0 with the next: fixed). On: the calibrated rotation of the front pair is about 0.2 deg off on this sequence, which makes the scale 10 % short
+  camera_extrinsic_translation_sigma: 0.0   # cameras 1, 2, ...: prior sigma of the translation from camera 0 estimated online [m]
+  camera_time_offset_sigma: 0.02  # prior sigma [s] of the residual inter-camera timing calibration
+  triangulation:
+    max_iterations: 5           # refinement: max accepted steps
+    initial_damping: 1.0e-3
+    max_damping: 1.0e10         # the refinement gives up at this damping
+    min_step: 1.0e-6            # converged step norm
+    min_relative_decrease: 1.0e-6   # converged relative cost decrease
+    damping_factor: 10.0
+    min_depth: 0.10             # min depth along the anchor ray [m]
+    max_depth: 1000000.0        # max depth along the anchor ray [m]
+    max_depth_baseline_ratio: 1000.0  # max distance / baseline ratio
+    max_condition_number: 1000000.0   # max condition number of the linear triangulation
+
+gps:
+  enabled: 0                    # 1: use the positions of gps_data.csv in the dataset folder (written by prepare_urbanv2x.py)
+  lever_arm: [0.0, 0.0, 0.0]    # antenna position in the IMU frame [m]; the calibration does not give it
+  max_alignment_heading_sigma: 0.01   # the alignment of the odometry frame with the GPS frame starts when the fit of the first positions gives the heading this well [rad]
+  gate: 1                       # chi-square gate (95 %) of every position; 0: every position is used
+  max_gate_rejections: 3        # positions rejected in a row that start the frame alignment again (0: never)

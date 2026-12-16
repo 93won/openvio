@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 
@@ -44,6 +45,7 @@ const ImU32 kColorTooFew = IM_COL32(150, 150, 150, 200);
 const ImU32 kColorMap = IM_COL32(200, 200, 210, 110);
 const ImU32 kColorClone = IM_COL32(120, 170, 255, 220);
 const ImU32 kColorLandmark = IM_COL32(240, 90, 240, 255);
+const ImU32 kColorGps = IM_COL32(90, 230, 240, 255);
 
 ImVec4 ToVec4(ImU32 color) { return ImGui::ColorConvertU32ToFloat4(color); }
 
@@ -66,13 +68,40 @@ ImU32 ColorOf(FeatureState state) {
 
 }  // namespace
 
-ViewerFrame ViewerFrame::FromOdometry(const VisualInertialOdometry& odometry, const cv::Mat& image) {
+ViewerFrame ViewerFrame::FromOdometry(const VisualInertialOdometry& odometry, const std::vector<cv::Mat>& images) {
   const FrameReport& report = odometry.report();
   const Estimator& estimator = odometry.estimator();
   ViewerFrame frame;
   frame.index = report.index;
-  frame.image = image;
   frame.initialized = report.has_state;
+
+  // One camera: its image. Several: every image scaled to the width of the camera-0 image, two per row; a pixel of
+  // camera k is drawn at origin[k] + scale[k] * pixel
+  std::vector<Eigen::Vector2d> origin(images.size(), Eigen::Vector2d::Zero());
+  std::vector<double> scale(images.size(), 1.0);
+  frame.image = images[0];
+  if (images.size() > 1) {
+    const int width = images[0].cols;
+    std::vector<cv::Mat> tiles(images.size());
+    int rows = 0;
+    for (size_t k = 0; k < images.size(); ++k) {
+      if (k % 2 == 0 && k > 0) {
+        rows += std::max(tiles[k - 2].rows, tiles[k - 1].rows);
+      }
+      origin[k] = Eigen::Vector2d(static_cast<double>(k % 2) * width, rows);
+      if (!images[k].empty()) {
+        scale[k] = static_cast<double>(width) / images[k].cols;
+        cv::resize(images[k], tiles[k], cv::Size(width, cvRound(images[k].rows * scale[k])));
+      }
+    }
+    rows += std::max(tiles[(images.size() - 1) / 2 * 2].rows, tiles.back().rows);
+    frame.image = cv::Mat::zeros(rows, 2 * width, images[0].type());
+    for (size_t k = 0; k < images.size(); ++k) {
+      if (!tiles[k].empty()) {
+        tiles[k].copyTo(frame.image(cv::Rect(cvRound(origin[k].x()), cvRound(origin[k].y()), width, tiles[k].rows)));
+      }
+    }
+  }
 
   // The state is at the sensor-0 exposure (image time plus the estimated time offset)
   frame.timestamp = frame.initialized ? estimator.timestamp() : report.timestamp;
@@ -94,9 +123,13 @@ ViewerFrame ViewerFrame::FromOdometry(const VisualInertialOdometry& odometry, co
       states[track.id] = state;
     }
   }
-  for (const auto& observation : report.observations) {
-    const auto it = states.find(observation.id);
-    frame.features.push_back({observation.pixel, it == states.end() ? FeatureState::kTracking : it->second});
+  // The tracked features, then their matches in the other cameras with the state of the same track
+  for (const auto* observations : {&report.observations, &report.matches}) {
+    for (const auto& observation : *observations) {
+      const auto it = states.find(observation.id);
+      frame.features.push_back({origin[observation.camera] + scale[observation.camera] * observation.pixel,
+                                it == states.end() ? FeatureState::kTracking : it->second});
+    }
   }
 
   if (!frame.initialized) {
@@ -125,6 +158,7 @@ ViewerFrame ViewerFrame::FromOdometry(const VisualInertialOdometry& odometry, co
   for (const auto& [id, p] : estimator.Landmarks()) {
     frame.landmarks.push_back(p);
   }
+  frame.gps_points = estimator.gps_points();
   frame.stats = estimator.statistics();
   return frame;
 }
@@ -152,6 +186,8 @@ Viewer::Viewer(int width, int height)
       has_frame_(false),
       align_R_(Eigen::Matrix3d::Identity()),
       align_t_(Eigen::Vector3d::Zero()),
+      draw_R_(Eigen::Matrix3d::Identity()),
+      draw_t_(Eigen::Vector3d::Zero()),
       aligned_(false) {}
 
 Viewer::~Viewer() {
@@ -247,21 +283,31 @@ void Viewer::UpdateAlignment() {
   }
   mean_e /= static_cast<double>(est.size());
   mean_g /= static_cast<double>(est.size());
-  Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
-  for (size_t i = 0; i < est.size(); ++i) {
-    cov += (gt[i] - mean_g) * (est[i] - mean_e).transpose();
-  }
-  // Too little motion to define the rotation
-  if (cov.norm() < 1.0) {
+  // Least-squares rotation about a pair of reference points, g = R e + t there; false with too little motion to
+  // define the rotation
+  auto fit = [&](const Eigen::Vector3d& ref_e, const Eigen::Vector3d& ref_g, Eigen::Matrix3d* R, Eigen::Vector3d* t) {
+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+    for (size_t i = 0; i < est.size(); ++i) {
+      cov += (gt[i] - ref_g) * (est[i] - ref_e).transpose();
+    }
+    if (cov.norm() < 1.0) {
+      return false;
+    }
+    Eigen::JacobiSVD<Eigen::Matrix3d> svd(cov, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    Eigen::Matrix3d D = Eigen::Matrix3d::Identity();
+    if ((svd.matrixU() * svd.matrixV().transpose()).determinant() < 0.0) {
+      D(2, 2) = -1.0;
+    }
+    *R = svd.matrixU() * D * svd.matrixV().transpose();
+    *t = ref_g - *R * ref_e;
+    return true;
+  };
+  // Error plot and RMSE: about the two means, the rigid alignment of the evaluation
+  if (!fit(mean_e, mean_g, &align_R_, &align_t_)) {
     return;
   }
-  Eigen::JacobiSVD<Eigen::Matrix3d> svd(cov, Eigen::ComputeFullU | Eigen::ComputeFullV);
-  Eigen::Matrix3d D = Eigen::Matrix3d::Identity();
-  if ((svd.matrixU() * svd.matrixV().transpose()).determinant() < 0.0) {
-    D(2, 2) = -1.0;
-  }
-  align_R_ = svd.matrixU() * D * svd.matrixV().transpose();
-  align_t_ = mean_g - align_R_ * mean_e;
+  // 3D view: about the two first points, so that the estimate and the ground truth start at one point
+  fit(est.front(), gt.front(), &draw_R_, &draw_t_);
   aligned_ = true;
 
   // Position error of the whole history with the new alignment
@@ -296,6 +342,7 @@ void Viewer::Push(const ViewerFrame& frame) {
   times_.push_back(frame.timestamp);
   positions_.push_back(frame.p);
   map_points_.insert(map_points_.end(), frame.accepted_points.begin(), frame.accepted_points.end());
+  gps_points_.insert(gps_points_.end(), frame.gps_points.begin(), frame.gps_points.end());
   const size_t max_points = 60000;
   if (map_points_.size() > max_points) {
     map_points_.erase(map_points_.begin(), map_points_.end() - max_points);
@@ -362,7 +409,10 @@ bool Viewer::RenderFrame() {
   const float left_width = std::floor(display.x * 0.62f);
   const float right_width = display.x - left_width;
   const float scene_height = std::floor(display.y * 0.62f);
-  const float image_height = std::min(display.y * 0.5f, right_width * 0.5f + 60.0f);
+  // The image panel follows the shape of the image (2:1 before the first image), up to half of the window; 80 px
+  // hold its title bar, padding and two legend lines
+  const float image_aspect = (texture_width_ > 0) ? static_cast<float>(texture_height_) / texture_width_ : 0.5f;
+  const float image_height = std::min(display.y * 0.5f, right_width * image_aspect + 80.0f);
   DrawScene(ImVec2(0.0f, 0.0f), ImVec2(left_width, scene_height));
   DrawPlotPanel(ImVec2(0.0f, scene_height), ImVec2(left_width, display.y - scene_height));
   DrawImagePanel(ImVec2(left_width, 0.0f), ImVec2(right_width, image_height));
@@ -504,7 +554,7 @@ void Viewer::DrawScene(const ImVec2& pos, const ImVec2& size) {
     }
   }
 
-  // Ground truth (aligned into the estimate frame) and the estimate
+  // Ground truth (turned into the estimate frame about the two start points) and the estimate
   if (show_ground_truth_ && aligned_ && !times_.empty()) {
     Eigen::Vector3d previous;
     bool has_previous = false;
@@ -512,7 +562,7 @@ void Viewer::DrawScene(const ImVec2& pos, const ImVec2& size) {
       if (gt_times_[i] < times_.front() || gt_times_[i] > times_.back()) {
         continue;
       }
-      const Eigen::Vector3d p = align_R_.transpose() * (gt_positions_[i] - align_t_);
+      const Eigen::Vector3d p = draw_R_.transpose() * (gt_positions_[i] - draw_t_);
       if (has_previous) {
         line(previous, p, kColorGroundTruth, 2.0f);
       }
@@ -522,6 +572,12 @@ void Viewer::DrawScene(const ImVec2& pos, const ImVec2& size) {
   }
   for (size_t i = 1; i < positions_.size(); ++i) {
     line(positions_[i - 1], positions_[i], kColorEstimate, 2.0f);
+  }
+  for (const auto& p : gps_points_) {
+    ImVec2 q;
+    if (project(p, q)) {
+      draw->AddCircle(q, 5.0f, kColorGps, 0, 2.0f);
+    }
   }
 
   // Clones and the current pose with its velocity
@@ -544,7 +600,7 @@ void Viewer::DrawScene(const ImVec2& pos, const ImVec2& size) {
   ImGui::SetCursorScreenPos(ImVec2(origin.x + 10.0f, origin.y + 8.0f));
   ImGui::TextColored(ToVec4(kColorEstimate), "estimate");
   ImGui::SameLine();
-  ImGui::TextColored(ToVec4(kColorGroundTruth), "  ground truth (rigid-aligned)");
+  ImGui::TextColored(ToVec4(kColorGroundTruth), "  ground truth (aligned at the start)");
   ImGui::SameLine();
   ImGui::TextColored(ToVec4(kColorAccepted), "  update points");
   ImGui::SameLine();
@@ -553,6 +609,10 @@ void Viewer::DrawScene(const ImVec2& pos, const ImVec2& size) {
   ImGui::TextColored(ToVec4(kColorMap), "  map");
   ImGui::SameLine();
   ImGui::TextColored(ImVec4(1.0f, 0.94f, 0.3f, 1.0f), "  velocity");
+  if (!gps_points_.empty()) {
+    ImGui::SameLine();
+    ImGui::TextColored(ToVec4(kColorGps), "  GPS positions (%zu)", gps_points_.size());
+  }
   ImGui::End();
 }
 
@@ -563,14 +623,36 @@ void Viewer::DrawImagePanel(const ImVec2& pos, const ImVec2& size) {
   ImGui::SetNextWindowSize(size);
   ImGui::Begin("Image", nullptr, flags);
   if (texture_width_ > 0) {
-    const float width = ImGui::GetContentRegionAvail().x;
-    const float scale = width / static_cast<float>(texture_width_);
-    const ImVec2 image_size(width, texture_height_ * scale);
+    // Legend: the feature counts by state, on as many lines as the panel width needs
+    const char* names[6] = {"tracking", "accepted", "gate", "triangulation", "short", "landmark"};
+    const ImU32 colors[6] = {kColorTracking, kColorAccepted, kColorGate, kColorTriangulation, kColorTooFew,
+                             kColorLandmark};
+    int counts[6] = {0, 0, 0, 0, 0, 0};
+    for (const auto& feature : current_.features) {
+      counts[static_cast<int>(feature.state)]++;
+    }
+    const ImVec2 available = ImGui::GetContentRegionAvail();
+    const float gap = 2.0f * ImGui::CalcTextSize(" ").x;
+    std::string items[6];
+    bool new_line[6] = {};  // The item starts a line
+    int lines = 1;
+    float x = 0.0f;
+    for (int k = 0; k < 6; ++k) {
+      items[k] = std::string(names[k]) + " " + std::to_string(counts[k]);
+      const float width = ImGui::CalcTextSize(items[k].c_str()).x;
+      new_line[k] = k > 0 && x + gap + width > available.x;
+      lines += new_line[k] ? 1 : 0;
+      x = (k == 0 || new_line[k]) ? width : x + gap + width;
+    }
+
+    // The whole image, as large as the panel width and the height above the legend allow
+    const float scale = std::min(available.x / static_cast<float>(texture_width_),
+                                 (available.y - lines * ImGui::GetTextLineHeightWithSpacing()) / texture_height_);
+    const ImVec2 image_size(texture_width_ * scale, texture_height_ * scale);
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     ImGui::Image(static_cast<ImTextureID>(texture_), image_size);
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    int counts[6] = {0, 0, 0, 0, 0, 0};
     for (const auto& feature : current_.features) {
       const ImVec2 q(origin.x + static_cast<float>(feature.uv.x()) * scale,
                      origin.y + static_cast<float>(feature.uv.y()) * scale);
@@ -580,19 +662,13 @@ void Viewer::DrawImagePanel(const ImVec2& pos, const ImVec2& size) {
       } else {
         draw->AddCircleFilled(q, 3.5f, color);
       }
-      counts[static_cast<int>(feature.state)]++;
     }
-    ImGui::TextColored(ToVec4(kColorTracking), "tracking %d", counts[0]);
-    ImGui::SameLine();
-    ImGui::TextColored(ToVec4(kColorAccepted), "  accepted %d", counts[1]);
-    ImGui::SameLine();
-    ImGui::TextColored(ToVec4(kColorGate), "  gate %d", counts[2]);
-    ImGui::SameLine();
-    ImGui::TextColored(ToVec4(kColorTriangulation), "  triangulation %d", counts[3]);
-    ImGui::SameLine();
-    ImGui::TextColored(ToVec4(kColorTooFew), "  short %d", counts[4]);
-    ImGui::SameLine();
-    ImGui::TextColored(ToVec4(kColorLandmark), "  landmark %d", counts[5]);
+    for (int k = 0; k < 6; ++k) {
+      if (k > 0 && !new_line[k]) {
+        ImGui::SameLine(0.0f, gap);
+      }
+      ImGui::TextColored(ToVec4(colors[k]), "%s", items[k].c_str());
+    }
   }
   ImGui::End();
 }

@@ -67,7 +67,8 @@ class LandmarkTracker {
    * @param frame Frame after tracking
    */
   void FindLandmarks(const std::vector<PixelObservation>& predictions, const Eigen::Matrix3d& R_GtoC,
-                     const cv::Mat& image, const FeatureTracker& tracker, Frame* frame);
+                     const cv::Mat& image, const FeatureTracker& tracker, Frame* frame,
+                     const Eigen::Matrix3d* R_second = nullptr);
 
   /**
    * @brief Store the patch of every landmark initialized or updated with the frame; the others keep their last one
@@ -79,7 +80,8 @@ class LandmarkTracker {
    * @param R_CtoG Camera orientation of the frame
    */
   void UpdatePatches(const Frame& frame, const cv::Mat& image, const std::vector<int>& landmark_ids,
-                     const std::vector<int>& updated_ids, const Eigen::Matrix3d& R_CtoG);
+                     const std::vector<int>& updated_ids, const Eigen::Matrix3d& R_CtoG,
+                     const Eigen::Matrix3d* R_second = nullptr);
 
   const Statistics& statistics() const { return statistics_; }
 

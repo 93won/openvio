@@ -197,30 +197,50 @@ bool ConfigLoader::Read(const std::string& path, const std::vector<std::string>&
   o.rig.R_ItoC = T_IfromC.block<3, 3>(0, 0).transpose();
   o.rig.p_IinC = -o.rig.R_ItoC * T_IfromC.block<3, 1>(0, 3);
   reader.Read("rig.clock_offset", &o.rig.clock_offset);
+  reader.Read("estimator.imu_time_exposures", &o.estimator.imu_time_exposures);
+  if (o.estimator.imu_time_exposures && o.camera.NumSensors() > 1) {
+    double second = o.rig.clock_offset;
+    reader.Read("rig.second_lens_clock_offset", &second);
+    o.rig.sensor_time_offset = second - o.rig.clock_offset;
+  }
 
-  // Stereo: a second camera with its own model and imu_from_camera1 (the IMU frame is shared, so the pair is fixed:
-  // p_C1 = R_C0toC1 p_C0 + p_C0inC1 with R_C0toC1 = R_ItoC1 R_ItoC0^T, p_C0inC1 = p_IinC1 - R_C0toC1 p_IinC0)
-  std::string model1;
-  reader.Read("camera1.model", &model1);
-  if (!model1.empty()) {
-    o.camera1.model_id = CameraModelFromName(model1);
-    if (o.camera1.model_id == CameraModelId::kInvalid) {
-      LOG_ERROR("Unknown camera1.model '{}'", model1);
+  // Several cameras: sections camera1, camera2, ... (until one is missing), each with its own model and
+  // imu_from_camera<k> (the IMU frame is shared, so camera k is tied to camera 0:
+  // p_Ck = R_C0toCk p_C0 + p_C0inCk with R_C0toCk = R_ItoCk R_ItoC0^T, p_C0inCk = p_IinCk - R_C0toCk p_IinC0)
+  for (int k = 1;; ++k) {
+    const std::string section = "camera" + std::to_string(k);
+    std::string model_k;
+    reader.Read(section + ".model", &model_k);
+    if (model_k.empty()) {
+      break;
+    }
+    Camera camera_k;
+    camera_k.model_id = CameraModelFromName(model_k);
+    if (camera_k.model_id == CameraModelId::kInvalid) {
+      LOG_ERROR("Unknown {}.model '{}'", section, model_k);
       return false;
     }
-    reader.Read("camera1.width", &o.camera1.width);
-    reader.Read("camera1.height", &o.camera1.height);
-    reader.Read("camera1.params", &o.camera1.params);
-    reader.Read("camera1.polar_exclusion_ratio", &o.camera1.polar_exclusion_ratio);
-    reader.Read("camera1.border_margin", &o.camera1.border_margin);
-    reader.Read("camera1.mask_rectangles", &o.camera1.mask_rectangles);
-    Eigen::Matrix4f imu_from_camera1 = Eigen::Matrix4f::Identity();
-    reader.Read("rig.imu_from_camera1", &imu_from_camera1);
-    const Eigen::Matrix4d T_IfromC1 = imu_from_camera1.cast<double>();
-    const Eigen::Matrix3d R_ItoC1 = T_IfromC1.block<3, 3>(0, 0).transpose();
-    const Eigen::Vector3d p_IinC1 = -R_ItoC1 * T_IfromC1.block<3, 1>(0, 3);
-    o.rig.R_C0toC1 = R_ItoC1 * o.rig.R_ItoC.transpose();
-    o.rig.p_C0inC1 = p_IinC1 - o.rig.R_C0toC1 * o.rig.p_IinC;
+    reader.Read(section + ".width", &camera_k.width);
+    reader.Read(section + ".height", &camera_k.height);
+    reader.Read(section + ".params", &camera_k.params);
+    reader.Read(section + ".polar_exclusion_ratio", &camera_k.polar_exclusion_ratio);
+    reader.Read(section + ".border_margin", &camera_k.border_margin);
+    reader.Read(section + ".mask_rectangles", &camera_k.mask_rectangles);
+    Eigen::Matrix4f imu_from_camera_k = Eigen::Matrix4f::Identity();
+    reader.Read("rig.imu_from_camera" + std::to_string(k), &imu_from_camera_k);
+    const Eigen::Matrix4d T_IfromCk = imu_from_camera_k.cast<double>();
+    const Eigen::Matrix3d R_ItoCk = T_IfromCk.block<3, 3>(0, 0).transpose();
+    const Eigen::Vector3d p_IinCk = -R_ItoCk * T_IfromCk.block<3, 1>(0, 3);
+    RigCamera rig_camera;
+    if (o.estimator.imu_time_exposures) {
+      double clock = o.rig.clock_offset;
+      reader.Read("rig.clock_offset" + std::to_string(k), &clock);
+      rig_camera.time_offset = clock - o.rig.clock_offset;
+    }
+    rig_camera.R_C0toC = R_ItoCk * o.rig.R_ItoC.transpose();
+    rig_camera.p_C0inC = p_IinCk - rig_camera.R_C0toC * o.rig.p_IinC;
+    o.other_cameras.push_back(camera_k);
+    o.rig.cameras.push_back(rig_camera);
   }
 
   // Feature tracker
@@ -259,6 +279,7 @@ bool ConfigLoader::Read(const std::string& path, const std::vector<std::string>&
   reader.Read("initializer.max_still_disparity", &init.max_still_disparity);
   reader.Read("initializer.rotation_compensated_disparity", &init.rotation_compensated_disparity);
   reader.Read("initializer.max_features", &init.max_features);
+  reader.Read("initializer.use_stereo", &init.use_stereo);
   reader.Read("initializer.refine_max_iterations", &init.refine_max_iterations);
   reader.Read("initializer.num_poses", &init.num_poses);
   reader.Read("initializer.min_rotation_deg", &init.min_rotation_deg);
@@ -286,6 +307,14 @@ bool ConfigLoader::Read(const std::string& path, const std::vector<std::string>&
   reader.Read("estimator.extrinsic_rotation_sigma", &estimator.extrinsic_rotation_sigma);
   reader.Read("estimator.extrinsic_translation_sigma", &estimator.extrinsic_translation_sigma);
   reader.Read("estimator.camera_param_sigma", &estimator.camera_param_sigma);
+  reader.Read("estimator.camera_extrinsic_rotation_sigma", &estimator.camera_extrinsic_rotation_sigma);
+  reader.Read("estimator.camera_extrinsic_translation_sigma", &estimator.camera_extrinsic_translation_sigma);
+  reader.Read("estimator.camera_time_offset_sigma", &estimator.camera_time_offset_sigma);
+  reader.Read("gps.enabled", &estimator.gps_enabled);
+  reader.Read("gps.lever_arm", &estimator.gps_lever_arm);
+  reader.Read("gps.max_alignment_heading_sigma", &estimator.gps_max_alignment_heading_sigma);
+  reader.Read("gps.gate", &estimator.gps_gate);
+  reader.Read("gps.max_gate_rejections", &estimator.gps_max_gate_rejections);
   TriangulationOptions& triangulation = estimator.triangulation;
   reader.Read("estimator.triangulation.max_iterations", &triangulation.max_iterations);
   reader.Read("estimator.triangulation.initial_damping", &triangulation.initial_damping);

@@ -849,14 +849,14 @@ FirstPoseMotion MotionFromFirstPose(const PoseChain& chain, double t) {
 
 /**
  * Linear moving start ([2]): unknowns x = [p_F of every used track, v_I0, g_I0] in the first IMU frame I0. The IMU at
- * pose k is at p_k = v DT - 1/2 g DT^2 + alpha_k, and a measured ray b of a point gives two rows
- * T(b) (R_ItoC R_I0toIk (p_F - p_k) + p_IinC) = 0 with the rows of T(b) orthogonal to b. Solved with |g| = G ([3]).
- * False (with the reason) when the rows do not add up or the constrained solution fails.
+ * pose k is at p_k = v DT - 1/2 g DT^2 + alpha_k, and a ray b of a point measured by camera c gives two rows
+ * T(b) (R_ItoC[c] R_I0toIk (p_F - p_k) + p_IinC[c]) = 0 with the rows of T(b) orthogonal to b. Solved with |g| = G
+ * ([3]). False (with the reason) when the rows do not add up or the constrained solution fails.
  */
 template <typename Tracks>
 bool SolveLinearStart(const Tracks& tracks, const PoseWindow& window, const PoseChain& chain,
-                      const Eigen::Matrix3d& R_ItoC, const Eigen::Vector3d& p_IinC, double gravity_magnitude,
-                      Eigen::VectorXd* x, InitializerResult& result) {
+                      const std::vector<Eigen::Matrix3d>& R_ItoC, const std::vector<Eigen::Vector3d>& p_IinC,
+                      double gravity_magnitude, Eigen::VectorXd* x, InitializerResult& result) {
   const int num_points = static_cast<int>(window.track_ids.size());
   const int v_col = 3 * num_points;
   Eigen::MatrixXd A = Eigen::MatrixXd::Zero(window.num_rows, v_col + 6);
@@ -874,11 +874,11 @@ bool SolveLinearStart(const Tracks& tracks, const PoseWindow& window, const Pose
       }
       const FirstPoseMotion m = MotionFromFirstPose(chain, track.times[i]);
       const Eigen::Matrix<double, 2, 3> T = OrthogonalRows(track.bearings[i]);
-      const Eigen::Matrix<double, 2, 3> Y = T * R_ItoC * m.R_I0toIk;
+      const Eigen::Matrix<double, 2, 3> Y = T * R_ItoC[track.cameras[i]] * m.R_I0toIk;
       A.block<2, 3>(row, 3 * f) = Y;
       A.block<2, 3>(row, v_col) = -m.DT * Y;
       A.block<2, 3>(row, v_col + 3) = 0.5 * m.DT * m.DT * Y;
-      b.segment<2>(row) = Y * m.alpha - T * p_IinC;
+      b.segment<2>(row) = Y * m.alpha - T * p_IinC[track.cameras[i]];
       row += 2;
     }
   }
@@ -909,8 +909,9 @@ std::map<double, FramePose> PosesInFirstFrame(const PoseWindow& window, const Po
 // Points of the linear solution that lie in front of every ray that observed them at a pose time
 template <typename Tracks>
 std::map<int, Eigen::Vector3d> PointsInFront(const Tracks& tracks, const PoseWindow& window, const Eigen::VectorXd& x,
-                                             const std::map<double, FramePose>& poses, const Eigen::Matrix3d& R_ItoC,
-                                             const Eigen::Vector3d& p_IinC) {
+                                             const std::map<double, FramePose>& poses,
+                                             const std::vector<Eigen::Matrix3d>& R_ItoC,
+                                             const std::vector<Eigen::Vector3d>& p_IinC) {
   std::map<int, Eigen::Vector3d> points;
   for (size_t f = 0; f < window.track_ids.size(); ++f) {
     const auto& track = tracks.at(window.track_ids[f]);
@@ -919,7 +920,8 @@ std::map<int, Eigen::Vector3d> PointsInFront(const Tracks& tracks, const PoseWin
     for (size_t i = 0; i < track.times.size() && in_front; ++i) {
       const auto pose = poses.find(track.times[i]);
       if (pose != poses.end()) {
-        const Eigen::Vector3d p_C = R_ItoC * pose->second.R_I0toIk * (p_F - pose->second.p) + p_IinC;
+        const int c = track.cameras[i];
+        const Eigen::Vector3d p_C = R_ItoC[c] * pose->second.R_I0toIk * (p_F - pose->second.p) + p_IinC[c];
         in_front = track.bearings[i].dot(p_C) > 0.0;
       }
     }
@@ -940,9 +942,9 @@ std::map<int, Eigen::Vector3d> PointsInFront(const Tracks& tracks, const PoseWin
 template <typename Tracks>
 bool RefineStart(const Tracks& tracks, const PoseWindow& window, const PoseChain& chain,
                  const std::map<double, FramePose>& poses, const std::map<int, Eigen::Vector3d>& points_I0,
-                 double newest, double gravity_magnitude, const Camera& camera, const Eigen::Matrix3d& R_ItoC,
-                 const Eigen::Vector3d& p_IinC, const Eigen::Matrix3d& R_GtoI0, const InitializerOptions& opt,
-                 InitializerResult& result) {
+                 double newest, double gravity_magnitude, const std::vector<Camera>& cameras,
+                 const std::vector<Eigen::Matrix3d>& R_ItoC, const std::vector<Eigen::Vector3d>& p_IinC,
+                 const Eigen::Matrix3d& R_GtoI0, const InitializerOptions& opt, InitializerResult& result) {
   constexpr double kPriorSigmaYaw = 1e-5;        // First-pose gauge [rad]
   constexpr double kPriorSigmaPosition = 1e-5;   // First-pose gauge [m]
   constexpr double kPriorSigmaGyroBias = 0.05;   // [rad/s]
@@ -1033,8 +1035,10 @@ bool RefineStart(const Tracks& tracks, const PoseWindow& window, const PoseChain
         problem.AddParameterBlock(block->second, 3);
       }
       const PoseBlocks at = pose_blocks(pose->second);
-      problem.AddResidualBlock(new ReprojectionCost(&camera, R_ItoC, p_IinC, track.pixels[i], opt.pixel_sigma),
-                               new ceres::CauchyLoss(1.0), std::vector<double*>{at.q, at.p, block->second});
+      const int c = track.cameras[i];
+      problem.AddResidualBlock(
+          new ReprojectionCost(&cameras[c], R_ItoC[c], p_IinC[c], track.pixels[i], opt.pixel_sigma),
+          new ceres::CauchyLoss(1.0), std::vector<double*>{at.q, at.p, block->second});
     }
   }
   result.num_refined_features = static_cast<int>(point_blocks.size());
@@ -1057,7 +1061,7 @@ bool RefineStart(const Tracks& tracks, const PoseWindow& window, const PoseChain
   }
 
   // Marginal covariance of the newest pose in the tangent space [theta, p, v, b_g, b_a]
-  const PoseBlocks last = pose_blocks(window.times.size() - 1);
+  const PoseBlocks last = pose_blocks(pose_of_time.at(newest));
   const std::array<const double*, 5> blocks{last.q, last.p, last.v, last.bg, last.ba};
   std::vector<std::pair<const double*, const double*>> pairs;
   for (size_t i = 0; i < blocks.size(); ++i) {
@@ -1135,36 +1139,81 @@ bool InitializerOptions::Check() const {
 }
 
 Initializer::Initializer(const InitializerOptions& options, const Camera& camera, const Rig& rig,
-                         const ImuNoise& imu_noise, double gravity_magnitude)
+                         const ImuNoise& imu_noise, double gravity_magnitude, const std::vector<Camera>& other_cameras)
     : options_(options),
-      camera_(camera),
-      R_ItoC_(rig.R_ItoC),
-      p_IinC_(rig.p_IinC),
+      cameras_{camera},
+      R_ItoC_{rig.R_ItoC},
+      p_IinC_{rig.p_IinC},
       imu_noise_(imu_noise),
-      gravity_magnitude_(gravity_magnitude) {}
+      gravity_magnitude_(gravity_magnitude) {
+  // Camera k: p_Ck = R_C0toCk (R_ItoC p_I + p_IinC) + p_C0inCk
+  for (size_t k = 0; options.use_stereo && k < other_cameras.size(); ++k) {
+    cameras_.push_back(other_cameras[k]);
+    R_ItoC_.push_back(rig.cameras[k].R_C0toC * rig.R_ItoC);
+    p_IinC_.push_back(rig.cameras[k].R_C0toC * rig.p_IinC + rig.cameras[k].p_C0inC);
+  }
+}
 
 void Initializer::AddImu(const ImuSample& sample) {
   imu_.push_back(sample);
 
   // Keep the samples the initializer can still use
-  const double oldest = sample.timestamp - options_.window_time - 0.10;
-  size_t drop = 0;
-  while (drop < imu_.size() && imu_[drop].timestamp < oldest) {
-    ++drop;
-  }
-  imu_.erase(imu_.begin(), imu_.begin() + static_cast<long>(drop));
+  TrimImu(sample.timestamp - options_.window_time - 0.10 - latest_offset_);
 }
 
-void Initializer::AddImage(Timestamp timestamp, const std::vector<PixelObservation>& observations) {
+std::optional<Eigen::Matrix3d> Initializer::ExposureRotation(Timestamp from, Timestamp to) const {
+  const auto [lo, hi] = std::minmax(from, to);
+  if (imu_.size() < 2 || imu_.front().timestamp > lo || imu_.back().timestamp < hi) {
+    return std::nullopt;
+  }
+  const Eigen::Matrix3d rotation = GyroRotationBetween(imu_, lo, hi, options_.gyro_bias_prior);
+  if (from < to) return Eigen::Matrix3d(rotation.transpose());
+  return rotation;
+}
+
+bool Initializer::TrimImu(double oldest_frame) {
+  // An early exposure can precede its selected frame. Its IMU interpolation needs the sample to its left.
+  const double oldest = oldest_frame + earliest_offset_;
+  auto first = std::lower_bound(imu_.begin(), imu_.end(), oldest,
+                                [](const ImuSample& s, double t) { return s.timestamp < t; });
+  const bool bracketed = first != imu_.begin();
+  if (bracketed && (earliest_offset_ != 0.0 || latest_offset_ != 0.0)) {
+    --first;
+  }
+  imu_.erase(imu_.begin(), first);
+  return bracketed;
+}
+
+void Initializer::AddImage(Timestamp timestamp, const std::vector<PixelObservation>& observations,
+                           const std::vector<double>& exposure_offsets) {
+  if (std::any_of(exposure_offsets.begin(), exposure_offsets.end(), [](double dt) { return dt != 0.0; })) {
+    exposure_offsets_[timestamp] = exposure_offsets;
+    const auto bounds = std::minmax_element(exposure_offsets.begin(), exposure_offsets.end());
+    earliest_offset_ = std::min(earliest_offset_, *bounds.first);
+    latest_offset_ = std::max(latest_offset_, *bounds.second);
+  }
   for (const auto& observation : observations) {
     Track& track = tracks_[observation.id];
     track.times.push_back(timestamp);
     track.pixels.push_back(observation.pixel);
-    track.bearings.push_back(camera_.Unproject(observation.pixel));
+    track.bearings.push_back(cameras_[observation.camera].Unproject(observation.pixel));
+    track.cameras.push_back(observation.camera);
   }
 }
 
+double Initializer::ExposureTime(const Track& track, size_t i) const {
+  const double t = track.times[i];
+  const auto it = exposure_offsets_.find(t);
+  if (it == exposure_offsets_.end()) {
+    return t;
+  }
+  const int camera = track.cameras[i];
+  const size_t sensor = camera == 0 ? cameras_[0].SensorOf(track.bearings[i]) : camera + 1;
+  return sensor < it->second.size() ? t + it->second[sensor] : t;
+}
+
 void Initializer::DropMeasurementsUpTo(double t) {
+  exposure_offsets_.erase(exposure_offsets_.begin(), exposure_offsets_.upper_bound(t));
   for (auto it = tracks_.begin(); it != tracks_.end();) {
     Track& track = it->second;
     size_t keep = 0;
@@ -1173,12 +1222,14 @@ void Initializer::DropMeasurementsUpTo(double t) {
         track.times[keep] = track.times[i];
         track.pixels[keep] = track.pixels[i];
         track.bearings[keep] = track.bearings[i];
+        track.cameras[keep] = track.cameras[i];
         ++keep;
       }
     }
     track.times.resize(keep);
     track.pixels.resize(keep);
     track.bearings.resize(keep);
+    track.cameras.resize(keep);
 
     if (keep == 0) {
       it = tracks_.erase(it);
@@ -1200,9 +1251,11 @@ double Initializer::NewestImageTime() const {
 
 void Initializer::MeanTrackMotion(std::optional<double> before, std::optional<double> after, double* mean,
                                   int* count) const {
-  // Per track: pixel distance from its first observation after `after` to its last later observation before `before`.
-  // Rotation compensated: the first ray is turned by the gyro into the camera of the last observation first, so that
-  // the distance measures translation only.
+  // Per track: pixel distance from its first observation after `after` to its last later observation before `before`
+  // (of camera 0). Rotation compensated: the first ray is turned by the gyro into the camera of the last observation
+  // first, so that the distance measures translation only.
+  const Camera& camera = cameras_[0];
+  const Eigen::Matrix3d& R_ItoC = R_ItoC_[0];
   std::vector<double> disparities;
   std::map<std::pair<double, double>, Eigen::Matrix3d> rotations;  // R_{I(first) <- I(last)} by observation times
   for (const auto& entry : tracks_) {
@@ -1213,14 +1266,14 @@ void Initializer::MeanTrackMotion(std::optional<double> before, std::optional<do
     }
     size_t first = num;
     for (size_t i = 0; i < num; ++i) {
-      if (!after || track.times[i] > *after) {
+      if (track.cameras[i] == 0 && (!after || track.times[i] > *after)) {
         first = i;
         break;
       }
     }
     size_t last = num;
     for (size_t i = first + 1; i < num; ++i) {
-      if (!before || track.times[i] < *before) {
+      if (track.cameras[i] == 0 && (!before || track.times[i] < *before)) {
         last = i;
       }
     }
@@ -1229,18 +1282,18 @@ void Initializer::MeanTrackMotion(std::optional<double> before, std::optional<do
     }
     Eigen::Vector2d from = track.pixels[first];
     if (options_.rotation_compensated_disparity) {
-      const auto key = std::make_pair(track.times[first], track.times[last]);
+      const auto key = std::make_pair(ExposureTime(track, first), ExposureTime(track, last));
       auto it = rotations.find(key);
       if (it == rotations.end()) {
         it = rotations.emplace(key, GyroRotationBetween(imu_, key.first, key.second, options_.gyro_bias_prior)).first;
       }
-      const Eigen::Vector3d ray = R_ItoC_ * it->second.transpose() * R_ItoC_.transpose() * track.bearings[first];
-      from = camera_.Project(ray);
-      if (!(from.x() >= 0.0 && from.y() >= 0.0 && from.x() < camera_.width && from.y() < camera_.height)) {
+      const Eigen::Vector3d ray = R_ItoC * it->second.transpose() * R_ItoC.transpose() * track.bearings[first];
+      from = camera.Project(ray);
+      if (!(from.x() >= 0.0 && from.y() >= 0.0 && from.x() < camera.width && from.y() < camera.height)) {
         continue;  // The turned ray leaves the image: no disparity to compare
       }
     }
-    const Eigen::Vector2d d = camera_.Residual(track.pixels[last], from);
+    const Eigen::Vector2d d = camera.Residual(track.pixels[last], from);
     disparities.push_back(std::hypot(d.x(), d.y()));
   }
 
@@ -1268,9 +1321,7 @@ InitializerResult Initializer::TryInitialize() {
 
   // Only the window is kept
   DropMeasurementsUpTo(oldest);
-  const auto first_kept =
-      std::find_if(imu_.begin(), imu_.end(), [&](const ImuSample& s) { return s.timestamp >= oldest; });
-  imu_.erase(imu_.begin(), first_kept);
+  TrimImu(oldest);
   result.num_tracks = static_cast<int>(tracks_.size());
 
   // Visual motion of the older and the newer half of the window
@@ -1288,12 +1339,18 @@ InitializerResult Initializer::TryInitialize() {
     moving_new = result.disparity_new > options_.max_still_disparity;
   }
 
-  // Still, then moving (a jerk): start at rest. Moving: the moving start. Still all along: wait.
+  // Still, then moving (a jerk): start at rest. Moving: the moving start. Still all along: wait, unless another camera
+  // sees the tracks of the newest image (use_stereo): the baseline between the cameras gives their depth, and the
+  // filter holds the still pose with them
   const bool jerk = !moving_old && moving_new;
   const bool still = !moving_old && !moving_new;
-  if (jerk && options_.excitation_accel_std > 0.0) {
+  int stereo_tracks = 0;
+  for (const auto& entry : tracks_) {
+    stereo_tracks += (entry.second.times.back() == newest && entry.second.cameras.back() != 0) ? 1 : 0;
+  }
+  if ((jerk || (still && stereo_tracks >= kMinDisparityTracks)) && options_.excitation_accel_std > 0.0) {
     result.method = "at rest";
-    result.success = StartAtRest(result);
+    result.success = StartAtRest(result, jerk);
     return result;
   }
   if (!still) {
@@ -1305,7 +1362,7 @@ InitializerResult Initializer::TryInitialize() {
   return result;
 }
 
-bool Initializer::StartAtRest(InitializerResult& result) const {
+bool Initializer::StartAtRest(InitializerResult& result, bool jerk) const {
   if (imu_.size() < 2) {
     result.reason = "not enough IMU samples";
     return false;
@@ -1317,8 +1374,8 @@ bool Initializer::StartAtRest(InitializerResult& result) const {
     return false;
   }
 
-  // Start at rest ([6]): the older half of the window (t_end - W, t_end - W/2] must be still and the newer half
-  // (t_end - W/2, t_end] excited (the platform started moving)
+  // Start at rest ([6]): the older half of the window (t_end - W, t_end - W/2] must be still and, with a jerk, the
+  // newer half (t_end - W/2, t_end] excited (the platform started moving)
   std::vector<Eigen::Vector3d> accel_newer;
   std::vector<Eigen::Vector3d> accel_older;
   std::vector<Eigen::Vector3d> gyro_older;
@@ -1349,7 +1406,7 @@ bool Initializer::StartAtRest(InitializerResult& result) const {
   const Eigen::Vector3d w_older = mean_of(gyro_older);
   result.accel_std_new = SampleStd(accel_newer, a_newer);
   result.accel_std_old = SampleStd(accel_older, a_older);
-  if (result.accel_std_new < options_.excitation_accel_std) {
+  if (jerk && result.accel_std_new < options_.excitation_accel_std) {
     result.reason = "no IMU excitation in the newer half";
     return false;
   }
@@ -1388,10 +1445,7 @@ bool Initializer::StartMoving(InitializerResult& result) {
 
   // Only the window is kept; the IMU must reach back before it
   DropMeasurementsUpTo(oldest);
-  const auto first_kept =
-      std::find_if(imu_.begin(), imu_.end(), [&](const ImuSample& s) { return s.timestamp >= oldest; });
-  const bool imu_before_window = first_kept != imu_.begin();
-  imu_.erase(imu_.begin(), first_kept);
+  const bool imu_before_window = TrimImu(oldest);
   result.num_tracks = static_cast<int>(tracks_.size());
   if (tracks_.size() < 0.75 * opt.max_features) {
     result.reason = "only " + std::to_string(tracks_.size()) + " tracks in the window";
@@ -1401,10 +1455,10 @@ bool Initializer::StartMoving(InitializerResult& result) {
     result.reason = "IMU window not yet full";
     return false;
   }
-  const std::map<int, Track> tracks = tracks_;
+  std::map<int, Track> tracks = tracks_;
 
   // ---- Pose times and the tracks that observe them
-  const PoseWindow window = ChoosePoseTimes(tracks, newest, opt.window_time, opt.num_poses);
+  PoseWindow window = ChoosePoseTimes(tracks, newest, opt.window_time, opt.num_poses);
   result.num_valid_tracks = static_cast<int>(window.track_ids.size());
   result.num_poses = static_cast<int>(window.times.size());
   if (result.num_poses < opt.num_poses) {
@@ -1415,8 +1469,47 @@ bool Initializer::StartMoving(InitializerResult& result) {
     result.reason = "only " + std::to_string(window.track_ids.size()) + " valid tracks";
     return false;
   }
+  if (!exposure_offsets_.empty()) {
+    // Select frames as usual, then place the chosen rays at their own IMU poses. Keep the nominal state epoch too.
+    const auto frames = std::move(window.times);
+    window.times = {newest};
+    window.num_rows = 0;
+    for (int id : window.track_ids) {
+      Track& track = tracks.at(id);
+      Track kept;
+      for (size_t i = 0; i < track.times.size(); ++i) {
+        if (frames.count(track.times[i])) {
+          const double t = ExposureTime(track, i);
+          window.times.insert(t);
+          kept.times.push_back(t);
+          kept.pixels.push_back(track.pixels[i]);
+          kept.bearings.push_back(track.bearings[i]);
+          kept.cameras.push_back(track.cameras[i]);
+          window.num_rows += 2;
+        }
+      }
+      track = std::move(kept);
+    }
+    window.first = *window.times.begin();
+    result.num_poses = static_cast<int>(window.times.size());
+    if (window.first < imu_.front().timestamp || *window.times.rbegin() > imu_.back().timestamp) {
+      result.reason = "IMU does not span the selected exposure times";
+      return false;
+    }
+  }
 
-  // ---- Rotation over the pose window: the gravity direction needs excitation
+  // ---- Rotation over the pose window: one camera separates gravity from the velocity only with rotation. Tracks that
+  // another camera measured at a pose time (use_stereo) are metric by the baseline between the cameras, and the IMU
+  // positions p_k = v DT - 1/2 g DT^2 + alpha_k of two pose times then give v and g without rotation
+  int stereo_tracks = 0;
+  for (int id : window.track_ids) {
+    const Track& track = tracks.at(id);
+    bool stereo = false;
+    for (size_t i = 0; i < track.times.size() && !stereo; ++i) {
+      stereo = track.cameras[i] != 0 && window.times.count(track.times[i]) > 0;
+    }
+    stereo_tracks += stereo ? 1 : 0;
+  }
   const std::vector<ImuSample> samples = ImuSamplesOverInterval(imu_, window.first, newest, false);
   if (samples.size() <= 2) {
     result.reason = "not enough IMU samples over the pose window";
@@ -1428,7 +1521,7 @@ bool Initializer::StartMoving(InitializerResult& result) {
     rotation += w.norm() * (samples[k + 1].timestamp - samples[k].timestamp);
   }
   result.rotation_deg = rotation * 180.0 / M_PI;
-  if (result.rotation_deg < opt.min_rotation_deg) {
+  if (stereo_tracks < kMinTracks && result.rotation_deg < opt.min_rotation_deg) {
     result.reason = "rotation " + std::to_string(result.rotation_deg) + " deg below threshold";
     return false;
   }
@@ -1463,7 +1556,7 @@ bool Initializer::StartMoving(InitializerResult& result) {
   }
 
   // ---- Refinement in the gravity-aligned frame that shares the origin of I0
-  return RefineStart(tracks, window, chain, poses, points, newest, gravity_magnitude_, camera_, R_ItoC_, p_IinC_,
+  return RefineStart(tracks, window, chain, poses, points, newest, gravity_magnitude_, cameras_, R_ItoC_, p_IinC_,
                      GravityAlignedRotation(g_I0), opt, result);
 }
 

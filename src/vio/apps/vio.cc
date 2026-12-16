@@ -36,7 +36,8 @@ void PrintUsage() {
                "  vio gui --dataset_path DIR --config_path FILE [--output_path FILE] [--shots_path DIR] "
                "[--exit_at_end] [--section.key=value ...]\n"
                "\n"
-               "  DIR holds images/ (or panocam/), cam_timestamps.txt, imu_data.csv (and gt.txt for the gui).\n"
+               "  DIR holds images/ (or panocam/), cam_timestamps.txt, imu_data.csv (and gt.txt for the gui,\n"
+               "  gps_data.csv for --gps.enabled=1).\n"
                "  FILE (output) receives the trajectory in TUM format. --section.key=value overrides one option of\n"
                "  the config file, e.g. --estimator.max_landmarks=150.\n";
 }
@@ -149,7 +150,7 @@ int RunGui(const Arguments& arguments) {
   double data_start = -1.0;
   pipeline.AddCallback(vio::OdometryPipeline::kFrameCallback, [&] {
     const vio::FrameReport& report = pipeline.odometry().report();
-    viewer.Push(vio::ViewerFrame::FromOdometry(pipeline.odometry(), pipeline.image()));
+    viewer.Push(vio::ViewerFrame::FromOdometry(pipeline.odometry(), pipeline.images()));
     if (!shots_path.empty() && report.index % 300 == 0) {
       screenshot("viewer_" + std::to_string(report.index) + ".png");
     }

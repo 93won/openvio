@@ -19,14 +19,12 @@
 #include <cmath>
 
 namespace vio {
-namespace {
 
-// Distorted normalized point of (x, y) and its derivative d (x_d, y_d) / d (x, y)
-Eigen::Vector2d Distort(const double* params, double x, double y, Eigen::Matrix2d* J) {
-  const double k1 = params[4];
-  const double k2 = params[5];
-  const double p1 = params[6];
-  const double p2 = params[7];
+Eigen::Vector2d PinholeRadtanCameraModel::Distort(const double* k, double x, double y, Eigen::Matrix2d* J) {
+  const double k1 = k[0];
+  const double k2 = k[1];
+  const double p1 = k[2];
+  const double p2 = k[3];
   const double x2 = x * x;
   const double y2 = y * y;
   const double xy = x * y;
@@ -44,8 +42,6 @@ Eigen::Vector2d Distort(const double* params, double x, double y, Eigen::Matrix2
                          y * radial + p1 * (r2 + 2.0 * y2) + 2.0 * p2 * xy);
 }
 
-}  // namespace
-
 Eigen::Vector2d PinholeRadtanCameraModel::Project(int width, int height, const double* params,
                                                   const Eigen::Vector3d& point, double* d_pixel_d_params) {
   (void)width;
@@ -60,7 +56,7 @@ Eigen::Vector2d PinholeRadtanCameraModel::Project(int width, int height, const d
   const double fy = params[1];
   const double x = point.x() / point.z();
   const double y = point.y() / point.z();
-  const Eigen::Vector2d d = Distort(params, x, y, nullptr);
+  const Eigen::Vector2d d = Distort(params + 4, x, y, nullptr);
   if (d_pixel_d_params != nullptr) {
     const double r2 = x * x + y * y;
     Eigen::Map<Eigen::Matrix<double, 2, kNumParameters>> D(d_pixel_d_params);
@@ -89,7 +85,7 @@ Eigen::Vector3d PinholeRadtanCameraModel::Unproject(int width, int height, const
   Eigen::Vector2d u = target;
   for (int iteration = 0; iteration < 20; ++iteration) {
     Eigen::Matrix2d J;
-    const Eigen::Vector2d e = Distort(params, u.x(), u.y(), &J) - target;
+    const Eigen::Vector2d e = Distort(params + 4, u.x(), u.y(), &J) - target;
     const Eigen::Vector2d step = J.partialPivLu().solve(e);
     u -= step;
     if (step.squaredNorm() < 1e-24) {
@@ -110,7 +106,7 @@ bool PinholeRadtanCameraModel::ProjectionJacobian(int width, int height, const d
   const double x = point.x() * iz;
   const double y = point.y() * iz;
   Eigen::Matrix2d J_distort;
-  Distort(params, x, y, &J_distort);
+  Distort(params + 4, x, y, &J_distort);
   Eigen::Matrix<double, 2, 3> J_normalized;  // d (x, y) / d point
   J_normalized << iz, 0.0, -x * iz,
                   0.0, iz, -y * iz;

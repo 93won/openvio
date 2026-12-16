@@ -89,9 +89,12 @@ cv::Mat ReadGrayPng(const std::string& path) {
 
 struct Dataset {
   std::vector<fs::path> images;
-  std::vector<fs::path> images1;  // Stereo: camera-1 image of every camera-0 image (empty path: none)
+  std::vector<std::vector<fs::path>> other_images;  // Several cameras: [k - 1][i] is the camera-k image of the
+                                                    // camera-0 image i (empty path: none)
   std::vector<double> image_times;
+  std::vector<std::vector<double>> other_image_times;  // [k - 1][i]: time of that camera-k image (empty: image_times)
   std::vector<ImuSample> imu;
+  std::vector<GpsSample> gps;  // Empty: none
 };
 
 // PNG files of a directory, sorted by name
@@ -107,31 +110,48 @@ std::vector<fs::path> ListImages(const fs::path& directory) {
   return images;
 }
 
-bool ReadDataset(const fs::path& root, bool stereo, Dataset* dataset) {
-  // Prepared datasets link the images as images/ (and the camera-1 images as images1/); raw sequences keep them in
+bool ReadDataset(const fs::path& root, int num_cameras, bool gps, Dataset* dataset) {
+  // Prepared datasets link the images as images/ (and the camera-k images as images<k>/); raw sequences keep them in
   // panocam/
   dataset->images = ListImages(fs::exists(root / "images") ? root / "images" : root / "panocam");
-  if (stereo) {
-    // A camera-1 image pairs with the camera-0 image of the same name (time stamp); without one, the image is
-    // processed monocular
+  for (int k = 1; k < num_cameras; ++k) {
+    // A camera-k image pairs with the camera-0 image of the same name (time stamp); without one, the image is
+    // processed without that camera
+    const std::string folder = "images" + std::to_string(k);
+    std::vector<fs::path> images_k;
     size_t pairs = 0;
     for (const fs::path& image : dataset->images) {
-      const fs::path image1 = root / "images1" / image.filename();
-      const bool exists = fs::exists(image1);
-      dataset->images1.push_back(exists ? image1 : fs::path());
+      const fs::path image_k = root / folder / image.filename();
+      const bool exists = fs::exists(image_k);
+      images_k.push_back(exists ? image_k : fs::path());
       pairs += exists ? 1 : 0;
     }
     if (pairs == 0) {
-      LOG_ERROR("Dataset {}: no camera-1 image in images1/ (stereo config)", root.string());
+      LOG_ERROR("Dataset {}: no camera-{} image in {}/ (the config has this camera)", root.string(), k, folder);
       return false;
     }
-    LOG_INFO("Stereo: {} of {} images have a camera-1 image", pairs, dataset->images.size());
+    LOG_INFO("Camera {}: {} of {} images have a camera-{} image", k, pairs, dataset->images.size(), k);
+    dataset->other_images.push_back(std::move(images_k));
   }
 
   std::ifstream times(root / "cam_timestamps.txt");
   double t;
   while (times >> t) {
     dataset->image_times.push_back(t);
+  }
+  // Cameras that are not exposed with camera 0 have their own times (optional file, one line per camera-0 image)
+  for (int k = 1; k < num_cameras; ++k) {
+    std::ifstream times_k(root / ("cam_timestamps" + std::to_string(k) + ".txt"));
+    std::vector<double> image_times_k;
+    while (times_k >> t) {
+      image_times_k.push_back(t);
+    }
+    if (!image_times_k.empty() && image_times_k.size() != dataset->image_times.size()) {
+      LOG_ERROR("Dataset {}: {} camera-{} image times for {} images", root.string(), image_times_k.size(), k,
+                dataset->image_times.size());
+      return false;
+    }
+    dataset->other_image_times.push_back(std::move(image_times_k));
   }
 
   // The IMU is read in single precision, as in the reference runs (D9 quirk)
@@ -145,6 +165,18 @@ bool ReadDataset(const fs::path& root, bool stereo, Dataset* dataset) {
     float ax, ay, az, gx, gy, gz;
     if (row >> timestamp >> ax >> ay >> az >> gx >> gy >> gz) {
       dataset->imu.push_back({timestamp, Eigen::Vector3d(gx, gy, gz), Eigen::Vector3d(ax, ay, az)});
+    }
+  }
+
+  // GPS positions (optional file): a header line, then timestamp, x, y, z, sigma
+  std::ifstream gps_file(root / "gps_data.csv");
+  std::getline(gps_file, line);
+  while (gps && std::getline(gps_file, line)) {
+    std::replace(line.begin(), line.end(), ',', ' ');
+    std::istringstream row(line);
+    GpsSample sample;
+    if (row >> sample.timestamp >> sample.position.x() >> sample.position.y() >> sample.position.z() >> sample.sigma) {
+      dataset->gps.push_back(sample);
     }
   }
   if (dataset->images.empty() || dataset->images.size() != dataset->image_times.size() || dataset->imu.size() < 2) {
@@ -199,6 +231,9 @@ struct RunTotals {
     for (int k = 0; k < 6; ++k) {
       sum.landmark_life_histogram[k] += s.landmark_life_histogram[k];
     }
+    sum.gps_updates += s.gps_updates;
+    sum.gps_rejected += s.gps_rejected;
+    sum.gps_nis_sum += s.gps_nis_sum;
     sum.landmarks_in_state = std::max(sum.landmarks_in_state, s.landmarks_in_state);
     landmarks_in_state_sum += s.landmarks_in_state;
     ++images;
@@ -215,6 +250,15 @@ std::string CalibrationText(const VisualInertialOdometryOptions& options, const 
        << " extrinsic_rotation_deg=" << Format(dphi) << " extrinsic_translation_cm=" << Format(dp)
        << " camera_params=" << Format(Eigen::Map<const Eigen::VectorXd>(estimator.camera().params.data(),
                                                                            estimator.camera().params.size()));
+  // Cameras 1, 2, ...: transform from camera 0 relative to the configured one, and the time offset after camera 0
+  for (size_t k = 0; k < rig.cameras.size(); ++k) {
+    const RigCamera& camera = rig.cameras[k];
+    const RigCamera& configured = options.rig.cameras[k];
+    text << " camera" << k + 1 << "_time_offset=" << camera.time_offset << " camera" << k + 1 << "_rotation_deg="
+         << Format(Eigen::Vector3d(LogSO3(camera.R_C0toC * configured.R_C0toC.transpose()) * 180.0 / M_PI))
+         << " camera" << k + 1 << "_translation_cm="
+         << Format(Eigen::Vector3d(100.0 * (camera.p_C0inC - configured.p_C0inC)));
+  }
   return text.str();
 }
 
@@ -240,8 +284,12 @@ void OdometryPipeline::Callback(CallbackType type) const {
 
 bool OdometryPipeline::Run() {
   Dataset dataset;
-  if (!ReadDataset(dataset_path_, options_.IsStereo(), &dataset)) {
+  if (!ReadDataset(dataset_path_, options_.NumCameras(), options_.estimator.gps_enabled, &dataset)) {
     return false;
+  }
+  if (options_.estimator.gps_enabled && dataset.gps.empty()) {
+    LOG_INFO("Dataset {}: no GPS position in gps_data.csv, running without GPS", dataset_path_);
+    options_.estimator.gps_enabled = false;
   }
   std::ofstream out;
   if (!output_path_.empty()) {
@@ -258,45 +306,80 @@ bool OdometryPipeline::Run() {
   RunTotals totals;
   int initialized_index = -1;
   size_t next_imu = 0;
+  size_t next_gps = 0;
+  bool gps_frame = false;  // The GPS frame alignment exists
   stop_ = false;
 
   // The next image is decoded while this one is processed, as a camera driver delivers images
   auto read_async = [](const std::vector<fs::path>& images, size_t i) {
     return std::async(std::launch::async, ReadGrayPng, images[i].string());
   };
-  const bool stereo = !dataset.images1.empty();
+  const size_t num_others = dataset.other_images.size();
   std::future<cv::Mat> next_image = read_async(dataset.images, 0);
-  std::future<cv::Mat> next_image1 = stereo ? read_async(dataset.images1, 0) : std::future<cv::Mat>();
+  std::vector<std::future<cv::Mat>> next_others(num_others);
+  for (size_t k = 0; k < num_others; ++k) {
+    next_others[k] = read_async(dataset.other_images[k], 0);
+  }
   for (size_t i = 0; i < dataset.images.size() && !stop_; ++i) {
-    // A live system processes an image once the IMU has passed its capture time
+    // A live system processes an image once the IMU has passed its capture time (of the last exposed camera, when
+    // the cameras have their own image times)
     const double image_time = dataset.image_times[i];
-    while (next_imu < dataset.imu.size()) {
+    std::vector<Timestamp> other_times;
+    for (const std::vector<double>& times_k : dataset.other_image_times) {
+      other_times.push_back(times_k.empty() ? image_time : times_k[i]);
+    }
+    if (std::all_of(dataset.other_image_times.begin(), dataset.other_image_times.end(),
+                    [](const std::vector<double>& times_k) { return times_k.empty(); })) {
+      other_times.clear();
+    }
+    std::vector<bool> other_present;
+    if (options_.estimator.imu_time_exposures) {
+      for (const auto& camera_images : dataset.other_images) other_present.push_back(!camera_images[i].empty());
+    }
+    const double capture_time = odometry_->CaptureTime(image_time, other_times, other_present);
+    while (next_imu < dataset.imu.size() &&
+           (!options_.estimator.imu_time_exposures || next_imu == 0 || dataset.imu[next_imu - 1].timestamp <= capture_time)) {
       const ImuSample& sample = dataset.imu[next_imu++];
       odometry_->AddImu(sample);
-      if (odometry_->ToCameraClock(sample.timestamp) > odometry_->CaptureTime(image_time)) {
+      if (odometry_->ImuSampleTime(sample.timestamp) > capture_time) {
         break;
       }
     }
+    while (next_gps < dataset.gps.size() &&
+           odometry_->ImuSampleTime(dataset.gps[next_gps].timestamp) <= odometry_->CaptureTime(image_time)) {
+      odometry_->AddGps(dataset.gps[next_gps++]);
+    }
     cv::Mat image = next_image.get();
-    cv::Mat image1 = stereo ? next_image1.get() : cv::Mat();
+    std::vector<cv::Mat> others(num_others);
+    for (size_t k = 0; k < num_others; ++k) {
+      others[k] = next_others[k].get();
+    }
     if (i + 1 < dataset.images.size()) {
       next_image = read_async(dataset.images, i + 1);
-      if (stereo) {
-        next_image1 = read_async(dataset.images1, i + 1);
+      for (size_t k = 0; k < num_others; ++k) {
+        next_others[k] = read_async(dataset.other_images[k], i + 1);
       }
     }
-    if (image.empty() || (stereo && image1.empty() && !dataset.images1[i].empty())) {
-      LOG_ERROR("Cannot read the image {}", (image.empty() ? dataset.images : dataset.images1)[i].string());
+    if (image.empty()) {
+      LOG_ERROR("Cannot read the image {}", dataset.images[i].string());
       return false;
     }
     if (image.cols != options_.camera.width || image.rows != options_.camera.height) {
       cv::resize(image, image, cv::Size(options_.camera.width, options_.camera.height));
     }
-    if (!image1.empty() && (image1.cols != options_.camera1.width || image1.rows != options_.camera1.height)) {
-      cv::resize(image1, image1, cv::Size(options_.camera1.width, options_.camera1.height));
+    for (size_t k = 0; k < num_others; ++k) {
+      const Camera& camera_k = options_.other_cameras[k];
+      if (others[k].empty() && !dataset.other_images[k][i].empty()) {
+        LOG_ERROR("Cannot read the image {}", dataset.other_images[k][i].string());
+        return false;
+      }
+      if (!others[k].empty() && (others[k].cols != camera_k.width || others[k].rows != camera_k.height)) {
+        cv::resize(others[k], others[k], cv::Size(camera_k.width, camera_k.height));
+      }
     }
-    image_ = image;
-    if (!odometry_->ProcessImage(image_time, image, static_cast<int>(i), image1)) {
+    images_.assign(1, image);
+    images_.insert(images_.end(), others.begin(), others.end());
+    if (!odometry_->ProcessImage(image_time, image, static_cast<int>(i), others, other_times)) {
       LOG_ERROR("Odometry stopped at image {}: {}", i, odometry_->failure());
       Callback(kFrameCallback);
       return false;
@@ -315,9 +398,18 @@ bool OdometryPipeline::Run() {
       totals.Add(stats);
       const Eigen::Quaterniond q_ItoG(jpl::ToRotation(estimator.orientation()).transpose());
       const Eigen::Vector3d& p = estimator.position();
-      if (out.is_open()) {
-        out << estimator.timestamp() << ' ' << p.x() << ' ' << p.y() << ' ' << p.z() << ' ' << q_ItoG.x() << ' '
-            << q_ItoG.y() << ' ' << q_ItoG.z() << ' ' << q_ItoG.w() << '\n';
+      // With GPS the trajectory is written in the GPS frame, from the first image after the first frame alignment
+      Eigen::Vector3d p_out = p;
+      Eigen::Quaterniond q_out = q_ItoG;
+      gps_frame = gps_frame || estimator.GpsAligned();
+      if (gps_frame) {
+        const Eigen::AngleAxisd Rz(estimator.gps_yaw(), Eigen::Vector3d::UnitZ());
+        p_out = Rz * p + estimator.gps_translation();
+        q_out = Rz * q_ItoG;
+      }
+      if (out.is_open() && (!options_.estimator.gps_enabled || gps_frame)) {
+        out << estimator.timestamp() << ' ' << p_out.x() << ' ' << p_out.y() << ' ' << p_out.z() << ' ' << q_out.x()
+            << ' ' << q_out.y() << ' ' << q_out.z() << ' ' << q_out.w() << '\n';
       }
       if (estimator.marginalized_keyframe()) {
         Callback(kKeyframeCallback);
@@ -334,6 +426,12 @@ bool OdometryPipeline::Run() {
   }
 
   const EstimatorStatistics& s = totals.sum;
+  if (options_.estimator.imu_time_exposures) {
+    const auto& rows = estimator.nonzero_exposure_rows();
+    for (size_t slot = 0; slot < rows.size(); ++slot) {
+      LOG_INFO("Exposure rows: slot={} nonzero={}", slot, rows[slot]);
+    }
+  }
   const LandmarkTracker::Statistics& found = odometry_->landmark_tracker().statistics();
   auto by_loss = [](const int (&counts)[kNumTrackLosses]) {
     std::ostringstream text;
@@ -365,6 +463,11 @@ bool OdometryPipeline::Run() {
            by_loss(found.accepted_by_loss), found.offset_sum / std::max(1, found.added));
   if (initialized_index >= 0) {
     LOG_INFO("Calibration: {}", CalibrationText(options_, estimator));
+  }
+  if (gps_frame) {
+    LOG_INFO("GPS: updates={} gate_rejected={} mean_nis={:.2f} yaw_deg={:.4f} translation={}", s.gps_updates,
+             s.gps_rejected, s.gps_nis_sum / std::max(1, s.gps_updates + s.gps_rejected),
+             estimator.gps_yaw() * 180.0 / M_PI, Format(estimator.gps_translation(), 9));
   }
   return initialized_index >= 0;
 }

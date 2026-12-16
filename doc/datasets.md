@@ -5,6 +5,7 @@
 | PanoAir (17 drone flights) | 360° equirectangular, two lenses | `config/panoair.yaml` | by hand, from its Google Drive |
 | EuRoC MAV (11 sequences) | stereo pinhole | `config/euroc.yaml`, `config/euroc_stereo.yaml` | `scripts/python/download_dataset.py euroc` |
 | TUM-VI, 512 x 512 export | stereo fisheye | `config/tum_vi.yaml`, `config/tum_vi_stereo.yaml` | `scripts/python/download_dataset.py tumvi` |
+| UrbanV2X (car) | seven pinhole cameras around the car (the two front ones a stereo pair) | `config/urbanv2x.yaml` | by hand, from its site |
 
 Build, run and evaluate: [usage.md](usage.md).
 
@@ -43,15 +44,42 @@ not used. Then prepare every flight under the root:
 python3 scripts/python/prepare_panoair.py /data/PanoAir
 ```
 
+### UrbanV2X
+
+Download, for a sequence, the ROS 1 bag, the reference trajectory table and the calibration files (camera
+intrinsics, camera-IMU extrinsics) from the [UrbanV2X site](https://polyu-taslab.github.io/UrbanV2X/). Then
+
+```bash
+# Writes images/ ... images6/ (PNG), cam_timestamps.txt, imu_data.csv, gt.txt and gps_data.csv into the output folder
+python3 scripts/python/prepare_urbanv2x.py small_loop.bag gt_small_loop.txt calib/ /data/urbanv2x/small_loop
+build/bin/vio odometry --dataset_path /data/urbanv2x/small_loop --config_path config/urbanv2x.yaml \
+    --output_path small_loop.tum
+```
+
+The script reads the bag without ROS (Python 3 with NumPy and OpenCV). It writes the images at a quarter of their
+width and height (`--scale`, 550 x 435), the size of `config/urbanv2x.yaml`; `--print_config` prints the camera and
+rig values of the config from the calibration files. The IMU frame is x right, y forward, z up. Every file is on the
+IMU clock: the image times get the calibration's camera-IMU time shift, the IMU samples the line fitted to their
+stamps over the sample counter, and the reference trajectory and the GPS fixes the offset between UTC and the IMU
+clock, which the script measures (the yaw rate of the reference against the gyro). The ground truth is the pose of
+the reference unit of the car, in east, north, up at its first row; the calibration gives no transform from it to
+the IMU.
+
+The script also writes `gps_data.csv`: every fix of the car's GPS receiver (1 Hz), from its latitude, longitude and
+ellipsoidal height in the frame of the ground truth, and the horizontal accuracy the receiver reports as sigma. Add
+`--gps.enabled=1` to use it.
+
 ## Folder format
 
 | File | Content |
 |---|---|
 | `images/` or `panocam/` | PNG images, processed in the order of their names (resized to `camera.width` x `camera.height` if needed) |
-| `images1/` (stereo) | camera-1 PNG images; one pairs with the camera-0 image of the same file name (a camera-0 image without one is processed monocular) |
+| `images1/`, `images2/`, ... (several cameras) | PNG images of camera 1, 2, ...; one pairs with the camera-0 image of the same file name (a camera-0 image without one is processed without that camera) |
 | `cam_timestamps.txt` | one image time per line [s], in the order of the images |
+| `cam_timestamps1.txt`, `cam_timestamps2.txt`, ... (optional) | cameras that are not exposed with camera 0: the time of the camera-1, camera-2, ... image of every camera-0 image, one per line [s]; without the file a camera is exposed with camera 0 (up to its rig time offset) |
 | `imu_data.csv` | a header line, then `timestamp,ax,ay,az,gx,gy,gz` [s, m/s^2, rad/s] |
 | `gt.txt` (optional) | ground truth in TUM format (`time x y z qx qy qz qw`), shown by `vio gui` |
+| `gps_data.csv` (optional) | a header line, then `timestamp,x,y,z,sigma`: GPS antenna positions on the IMU clock in a local metric frame (x east, y north, z up) [s, m] and their standard deviation per axis [m]; used with `gps.enabled: 1` |
 
 The IMU is read in single precision (as in the reference runs). `prepare_asl_dataset.py` writes `images/` (a link to
 `cam0/data`), `images1/` (a link to `cam1/data`), `cam_timestamps.txt`, `imu_data.csv` and `gt.txt` (from

@@ -10,10 +10,13 @@
  * @par License
  * This project is released under the MIT License.
  *
- * Dataset folder: images/ (or panocam/) with PNG images sorted by name, cam_timestamps.txt (one time per image) and
- * imu_data.csv (header line, then timestamp, ax, ay, az, gx, gy, gz). Like a live system, an image is processed once
+ * Dataset folder: images/ (or panocam/) with PNG images sorted by name (images1/, images2/, ... for the other cameras
+ * of a rig, paired by file name), cam_timestamps.txt (one time per image; cam_timestamps<k>.txt, optional, the times
+ * of the camera-k images when the cameras are not exposed together) and imu_data.csv (header line, then
+ * timestamp, ax, ay, az, gx, gy, gz). Like a live system, an image is processed once
  * the IMU has passed its capture time. Output: one TUM line per processed image (time x y z qx qy qz qw of the IMU
- * pose at the sensor-0 exposure).
+ * pose at the sensor-0 exposure). With GPS (gps.enabled and gps_data.csv: header line, then timestamp, x, y, z,
+ * sigma) the positions before the capture time are added first, and the output is in the GPS frame.
  */
 
 #pragma once
@@ -35,7 +38,7 @@ class OdometryPipeline {
  public:
   enum CallbackType {
     kInitializedCallback,  // The estimator was initialized with the current image
-    kFrameCallback,        // An image was processed (odometry().report(), image())
+    kFrameCallback,        // An image was processed (odometry().report(), images())
     kKeyframeCallback,     // The oldest clone left the window with its final estimate (keyframe())
   };
 
@@ -60,7 +63,7 @@ class OdometryPipeline {
 
   // Valid inside the callbacks
   const VisualInertialOdometry& odometry() const { return *odometry_; }
-  const cv::Mat& image() const { return image_; }
+  const std::vector<cv::Mat>& images() const { return images_; }  // Of camera 0, 1, ... (empty: none of that camera)
   const Keyframe& keyframe() const { return *odometry_->estimator().marginalized_keyframe(); }
 
  private:
@@ -71,7 +74,7 @@ class OdometryPipeline {
   std::string output_path_;
   std::map<CallbackType, std::vector<std::function<void()>>> callbacks_;
   std::unique_ptr<VisualInertialOdometry> odometry_;
-  cv::Mat image_;
+  std::vector<cv::Mat> images_;
   bool stop_ = false;
 };
 

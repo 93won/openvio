@@ -49,7 +49,7 @@ struct ViewerFrame {
   double timestamp = 0.0;           // Image time [s]
   bool initialized = false;         // Estimator state is valid
   std::string status;               // Initialization or estimator status text
-  cv::Mat image;                    // Grayscale image
+  cv::Mat image;                    // Grayscale image (several cameras: their images side by side, two per row)
   std::vector<ViewerFeature> features;
 
   Eigen::Matrix3d R_ItoG = Eigen::Matrix3d::Identity();  // Orientation (IMU -> world)
@@ -63,10 +63,11 @@ struct ViewerFrame {
   std::vector<Eigen::Vector3d> accepted_points;  // Points used by the update
   std::vector<Eigen::Vector3d> rejected_points;  // Triangulated points rejected by the gate
   std::vector<Eigen::Vector3d> landmarks;        // Landmarks in the estimator state
+  std::vector<Eigen::Vector3d> gps_points;       // GPS positions used with this image
   EstimatorStatistics stats;                     // Update statistics
 
-  // Everything to show after the odometry processed an image
-  static ViewerFrame FromOdometry(const VisualInertialOdometry& odometry, const cv::Mat& image);
+  // Everything to show after the odometry processed an image; images: of camera 0, 1, ... (empty: none)
+  static ViewerFrame FromOdometry(const VisualInertialOdometry& odometry, const std::vector<cv::Mat>& images);
 };
 
 /**
@@ -108,7 +109,7 @@ class Viewer {
   void DrawControlPanel(const ImVec2& pos, const ImVec2& size);
   void DrawPlotPanel(const ImVec2& pos, const ImVec2& size);
 
-  // Rigid fit of the estimate onto the ground truth over the history
+  // Rigid fits of the estimate onto the ground truth over the history (for the error numbers and for the 3D view)
   void UpdateAlignment();
 
   // Ground-truth position at a time, interpolated; false outside its time range
@@ -153,8 +154,11 @@ class Viewer {
   std::vector<double> times_;       // History of processed images with a state
   std::vector<Eigen::Vector3d> positions_;
   std::vector<Eigen::Vector3d> map_points_;  // Accumulated accepted points
-  Eigen::Matrix3d align_R_;         // Estimate -> ground truth
+  std::vector<Eigen::Vector3d> gps_points_;  // Accumulated GPS positions
+  Eigen::Matrix3d align_R_;         // Estimate -> ground truth, fitted about the two means (error plot and RMSE)
   Eigen::Vector3d align_t_;
+  Eigen::Matrix3d draw_R_;          // The same fitted about the two first points (3D view: both lines start there)
+  Eigen::Vector3d draw_t_;
   bool aligned_;
 
   // Plot series

@@ -78,6 +78,11 @@ bool EstimatorOptions::Check() const {
   REQUIRE_OPTION(extrinsic_rotation_sigma >= 0.0);
   REQUIRE_OPTION(extrinsic_translation_sigma >= 0.0);
   REQUIRE_OPTION(camera_param_sigma >= 0.0);
+  REQUIRE_OPTION(camera_extrinsic_rotation_sigma >= 0.0);
+  REQUIRE_OPTION(camera_extrinsic_translation_sigma >= 0.0);
+  REQUIRE_OPTION(camera_time_offset_sigma >= 0.0);
+  REQUIRE_OPTION(gps_max_alignment_heading_sigma > 0.0);
+  REQUIRE_OPTION(gps_max_gate_rejections >= 0);
   return triangulation.Check();
 }
 
@@ -104,7 +109,7 @@ double Estimator::ChiSquaredQuantile(int dof, double probability) {
 }
 
 Estimator::Estimator(const EstimatorOptions& options, const Camera& camera, const Rig& rig, const ImuNoise& imu_noise,
-                     double gravity_magnitude, const Camera& camera1)
+                     double gravity_magnitude, const std::vector<Camera>& other_cameras)
     : options_(options),
       imu_noise_(imu_noise),
       gravity_magnitude_(gravity_magnitude),
@@ -119,12 +124,14 @@ Estimator::Estimator(const EstimatorOptions& options, const Camera& camera, cons
       ba_(Eigen::Vector3d::Zero()),
       rig_(rig),
       camera_(camera),
-      camera1_(camera1),
+      other_cameras_(other_cameras),
       q_fej_(0.0, 0.0, 0.0, 1.0),
       p_fej_(Eigen::Vector3d::Zero()),
       v_fej_(Eigen::Vector3d::Zero()) {
-  rig_.time_offset = 0.0;
-  rig_.sensor_time_offset = 0.0;
+  if (!options_.imu_time_exposures) {
+    rig_.time_offset = 0.0;
+    rig_.sensor_time_offset = 0.0;
+  }
 
   // 95% quantiles for the gate, precomputed for common sizes
   chi2_table_.assign(500, 0.0);
@@ -143,13 +150,16 @@ void Estimator::Initialize(Timestamp timestamp, const Eigen::Vector4d& q_GtoI, c
   bg_ = gyro_bias;
   ba_ = accel_bias;
   rig_ = initial_rig_;
-  rig_.time_offset = 0.0;
-  rig_.sensor_time_offset = 0.0;
+  if (!options_.imu_time_exposures) {
+    rig_.time_offset = 0.0;
+    rig_.sensor_time_offset = 0.0;
+  }
   camera_ = initial_camera_;
   q_fej_ = q_;
   p_fej_ = p_;
   v_fej_ = v_;
-  const int size = kSensorTimeOffset + 1 + CalibrationSize();
+  // The GPS frame alignment has no covariance until it starts (ProcessGps)
+  const int size = kSensorTimeOffset + 1 + CalibrationSize() + GpsSize();
   P_ = Eigen::MatrixXd::Zero(size, size);
   P_.topLeftCorner<15, 15>() = covariance;
   P_(kTimeOffset, kTimeOffset) = options_.time_offset_sigma * options_.time_offset_sigma;
@@ -164,16 +174,52 @@ void Estimator::Initialize(Timestamp timestamp, const Eigen::Vector4d& q_GtoI, c
     const int param = kExtrinsic + ExtrinsicSize() + k;
     P_(param, param) = options_.camera_param_sigma * options_.camera_param_sigma;
   }
+  for (int camera = 1; camera <= static_cast<int>(other_cameras_.size()); ++camera) {
+    const int index = kExtrinsic + CameraStates(camera);
+    if (CameraExtrinsicSize() > 0) {
+      const double s_rot = options_.camera_extrinsic_rotation_sigma;
+      const double s_pos = options_.camera_extrinsic_translation_sigma;
+      P_.block<3, 3>(index, index) = s_rot * s_rot * Eigen::Matrix3d::Identity();
+      P_.block<3, 3>(index + 3, index + 3) = s_pos * s_pos * Eigen::Matrix3d::Identity();
+    }
+    if (CameraTimeSize() > 0) {
+      const int offset = index + CameraExtrinsicSize();
+      P_(offset, offset) = options_.camera_time_offset_sigma * options_.camera_time_offset_sigma;
+    }
+  }
+  if (options_.imu_time_exposures) {
+    // Express the configured relative calibration priors in the IMU frame. For a secondary
+    // transform p_Ik = R_0k p_I0 + p_0k, the baseline rotation also moves the IMU lever arm.
+    Eigen::MatrixXd change = Eigen::MatrixXd::Identity(size, size);
+    change(kSensorTimeOffset, kTimeOffset) = 1.0;
+    for (int k = 1; k <= static_cast<int>(other_cameras_.size()); ++k) {
+      const int index = kExtrinsic + CameraStates(k);
+      if (CameraTimeSize() > 0) change(index + CameraExtrinsicSize(), kTimeOffset) = 1.0;
+      if (CameraExtrinsicSize() > 0) {
+        const auto& R = rig_.cameras[k - 1].R_C0toC;
+        change.block<3, 3>(index + 3, index) = Skew(R * rig_.p_IinC);
+        if (ExtrinsicSize() > 0) {
+          change.block<3, 3>(index, kExtrinsic) = R;
+          change.block<3, 3>(index + 3, kExtrinsic + 3) = R;
+        }
+      }
+    }
+    P_ = (change * P_ * change.transpose()).eval();
+    nonzero_exposure_rows_.assign(2 + other_cameras_.size(), 0);
+  }
   clones_.clear();
   sensor_motion_.clear();
   landmarks_.clear();
+  gps_aligned_ = false;
+  gps_rejections_ = 0;
+  gps_pairs_.clear();
   tracks_.clear();
   failure_.clear();
   initialized_ = true;
 }
 
 void Estimator::SetTimeOffsets(double time_offset, double sensor_time_offset) {
-  time_ += time_offset - rig_.time_offset;
+  if (!options_.imu_time_exposures) time_ += time_offset - rig_.time_offset;
   rig_.time_offset = time_offset;
   rig_.sensor_time_offset = sensor_time_offset;
 }
@@ -190,6 +236,12 @@ bool Estimator::UpdateAccelBiasComponent(const Eigen::Vector3d& direction, doubl
 }
 
 void Estimator::AddImu(const ImuSample& sample) { imu_.push_back(sample); }
+
+void Estimator::AddGps(const GpsSample& sample) {
+  if (options_.gps_enabled && sample.sigma > 0.0) {
+    gps_.push_back(sample);
+  }
+}
 
 bool Estimator::KalmanUpdate(const SparseJacobian& H, const Eigen::VectorXd& r) {
   // Kalman update with the pixel noise on every row (P. S. Maybeck, "Stochastic Models, Estimation, and Control",
@@ -255,7 +307,10 @@ void Estimator::ApplyCorrection(const Eigen::VectorXd& dx) {
   bg_ += dx.segment<3>(9);
   ba_ += dx.segment<3>(12);
   rig_.time_offset += dx(kTimeOffset);
-  rig_.sensor_time_offset += dx(kSensorTimeOffset);
+  rig_.sensor_time_offset += options_.imu_time_exposures ? dx(kSensorTimeOffset) - dx(kTimeOffset)
+                                                       : dx(kSensorTimeOffset);
+  const Eigen::Matrix3d previous_R = rig_.R_ItoC;
+  const Eigen::Vector3d previous_p = rig_.p_IinC;
   if (ExtrinsicSize() > 0) {
     rig_.R_ItoC = ExpSO3(-dx.segment<3>(kExtrinsic)) * rig_.R_ItoC;
     rig_.p_IinC += dx.segment<3>(kExtrinsic + 3);
@@ -263,9 +318,36 @@ void Estimator::ApplyCorrection(const Eigen::VectorXd& dx) {
   for (int k = 0; k < CameraParamSize(); ++k) {
     camera_.params[k] += dx(kExtrinsic + ExtrinsicSize() + k);
   }
+  for (int camera = 1; camera <= static_cast<int>(other_cameras_.size()); ++camera) {
+    RigCamera& rig_camera = rig_.cameras[camera - 1];
+    const int index = kExtrinsic + CameraStates(camera);
+    if (CameraExtrinsicSize() > 0 && options_.imu_time_exposures) {
+      // Update the camera's IMU transform directly, then expose the relative rig calibration
+      // expected by the stereo tracker, viewer and configuration interface.
+      const Eigen::Matrix3d R = ExpSO3(-dx.segment<3>(index)) * rig_camera.R_C0toC * previous_R;
+      const Eigen::Vector3d p = rig_camera.R_C0toC * previous_p + rig_camera.p_C0inC + dx.segment<3>(index + 3);
+      // The input calibration is float-rounded. Use its actual inverse when converting
+      // back to the public relative transform so rounding error never compounds per update.
+      rig_camera.R_C0toC = R * rig_.R_ItoC.inverse();
+      rig_camera.p_C0inC = p - rig_camera.R_C0toC * rig_.p_IinC;
+    } else if (CameraExtrinsicSize() > 0) {
+      rig_camera.R_C0toC = ExpSO3(-dx.segment<3>(index)) * rig_camera.R_C0toC;
+      rig_camera.p_C0inC += dx.segment<3>(index + 3);
+    }
+    if (CameraTimeSize() > 0) {
+      rig_camera.time_offset += dx(index + CameraExtrinsicSize()) - (options_.imu_time_exposures ? dx(kTimeOffset) : 0.0);
+    }
+  }
+  if (GpsSize() > 0) {
+    gps_yaw_ += dx(GpsIndex());
+    gps_translation_ += dx.segment<3>(GpsIndex() + 1);
+  }
   for (auto& clone : clones_) {
     clone.q = turn(dx.segment<3>(clone.index), clone.q);
     clone.p += dx.segment<3>(clone.index + 3);
+    if (options_.imu_time_exposures) {
+      clone.v += dx.segment<3>(clone.index + 6);
+    }
   }
   for (auto& entry : landmarks_) {
     entry.second.theta += dx.segment<3>(entry.second.index);
@@ -324,7 +406,7 @@ void Estimator::RemoveClone(size_t c) {
   const int index = clones_[c].index;
   clones_.erase(clones_.begin() + static_cast<long>(c));
   sensor_motion_.erase(sensor_motion_.begin() + static_cast<long>(c));
-  RemoveFromCovariance({{index, 6}});
+  RemoveFromCovariance({{index, CloneSize()}});
 }
 
 Estimator::TrackSelection Estimator::SelectTracks(Timestamp timestamp) {
@@ -391,7 +473,8 @@ Estimator::TrackSelection Estimator::SelectTracks(Timestamp timestamp) {
   return selection;
 }
 
-bool Estimator::ProcessImage(Timestamp timestamp, const std::vector<PixelObservation>& observations) {
+bool Estimator::ProcessImage(Timestamp timestamp, const std::vector<PixelObservation>& observations,
+                             const std::vector<double>& camera_dt) {
   statistics_ = EstimatorStatistics();
   track_reports_.clear();
   marginalized_.reset();
@@ -400,32 +483,36 @@ bool Estimator::ProcessImage(Timestamp timestamp, const std::vector<PixelObserva
     return false;
   }
 
-  // New measurements enter the track database before the update (stereo: a camera-1 measurement follows the camera-0
-  // one of its track; the image count and the keyframe report follow camera 0)
+  // New measurements enter the track database before the update (several cameras: the measurement of another camera
+  // follows the one of the camera that tracks the feature; the image count follows the first measurement of the
+  // image, the keyframe report camera 0)
   std::vector<PixelObservation> camera0_observations;
   std::vector<Eigen::Vector3d> rays;
   camera0_observations.reserve(observations.size());
   rays.reserve(observations.size());
   for (const auto& observation : observations) {
     Track& track = tracks_[observation.id];
+    if (track.times.empty() || track.times.back() != timestamp) {
+      track.frames++;
+    }
     track.times.push_back(timestamp);
     track.pixels.push_back(observation.pixel);
     track.cameras.push_back(observation.camera);
+    track.bearings.push_back(CameraOf(observation.camera).Unproject(observation.pixel));
     if (observation.camera == 0) {
-      track.bearings.push_back(camera_.Unproject(observation.pixel));
-      track.frames++;
       camera0_observations.push_back(observation);
       rays.push_back(track.bearings.back());
-    } else {
-      track.bearings.push_back(camera1_.Unproject(observation.pixel));
     }
   }
 
-  if (!PropagateToImage(timestamp)) {
+  gps_points_.clear();
+  const double clone_time = options_.imu_time_exposures ? timestamp : timestamp + rig_.time_offset;
+  if (!ProcessGps(clone_time) || !PropagateToImage(timestamp, clone_time)) {
     return false;
   }
   clones_.back().observations = std::move(camera0_observations);
   clones_.back().rays = std::move(rays);
+  clones_.back().camera_dt = camera_dt;
 
   // The first updates wait for min(max_clones, 5) clones, so that a track has a baseline to be triangulated from
   if (static_cast<int>(clones_.size()) < std::min(options_.max_clones, 5)) {
@@ -501,7 +588,18 @@ bool Estimator::ProcessImage(Timestamp timestamp, const std::vector<PixelObserva
 
   // Keep one second of IMU before the state time, and back to the oldest clone (its sensor-1 motion is recomputed
   // from the gyro when the sensor time offset changes)
-  const double t_keep = std::min(time_ - 1.0, clones_.front().t_capture - 0.1);
+  double t_keep = std::min(time_ - 1.0, clones_.front().t_capture - 0.1);
+  if (options_.imu_time_exposures) {
+    // A secondary exposure can precede the oldest nominal clone. Keep its IMU bracket for relinearization.
+    for (const Clone& clone : clones_) {
+      const double primary = clone.t_capture + rig_.time_offset;
+      t_keep = std::min(t_keep, primary + std::min(0.0, rig_.sensor_time_offset));
+      for (size_t k = 0; k < rig_.cameras.size(); ++k) {
+        const double own = k < clone.camera_dt.size() ? clone.camera_dt[k] : 0.0;
+        t_keep = std::min(t_keep, primary + (own + rig_.cameras[k].time_offset));
+      }
+    }
+  }
   size_t drop = 0;
   while (drop + 2 < imu_.size() && imu_[drop + 1].timestamp < t_keep) {
     ++drop;
@@ -528,7 +626,14 @@ std::vector<std::pair<int, Eigen::Vector3d>> Estimator::Landmarks() const {
   return landmarks;
 }
 
-std::vector<PixelObservation> Estimator::PredictLandmarks(Timestamp timestamp, Eigen::Matrix3d* R_GtoC) const {
+CameraPose Estimator::PredictCameraPose(int camera, double exposure_imu_time) const {
+  Eigen::Vector3d rate;
+  const Eigen::Matrix3d R = GyroRotation(time_, exposure_imu_time, rate).transpose() * jpl::ToRotation(q_);
+  return CameraPoseOf(camera, R, p_ + v_ * (exposure_imu_time - time_));
+}
+
+std::vector<PixelObservation> Estimator::PredictLandmarks(Timestamp timestamp, Eigen::Matrix3d* R_GtoC,
+                                                          Eigen::Matrix3d* R_second) const {
   std::vector<PixelObservation> predicted;
   *R_GtoC = rig_.R_ItoC * jpl::ToRotation(q_);
   if (!initialized_) {
@@ -536,6 +641,22 @@ std::vector<PixelObservation> Estimator::PredictLandmarks(Timestamp timestamp, E
   }
   // IMU pose at the exposure: R_GtoI(t) = R_{I(state) <- I(t)}^T R_GtoI(state), p(t) = p + v (t - t_state)
   const double t_capture = timestamp + rig_.time_offset;
+  if (options_.imu_time_exposures && camera_.NumSensors() > 1) {
+    const CameraPose front = PredictCameraPose(0, t_capture);
+    const CameraPose back = PredictCameraPose(0, t_capture + rig_.sensor_time_offset);
+    *R_GtoC = front.R_GtoC;
+    if (R_second) *R_second = back.R_GtoC;
+    for (const auto& entry : landmarks_) {
+      const Eigen::Vector3d point = LandmarkPosition(entry.second, entry.second.theta);
+      Eigen::Vector3d ray = front.R_GtoC * (point - front.p_CinG);
+      if (camera_.SensorOf(ray) != 0) {
+        ray = back.R_GtoC * (point - back.p_CinG);
+        if (camera_.SensorOf(ray) == 0) continue;
+      }
+      if (ray.norm() > 1e-6) predicted.push_back({entry.first, camera_.Project(ray)});
+    }
+    return predicted;
+  }
   Eigen::Vector3d w_end;
   const Eigen::Matrix3d R_GtoI = GyroRotation(time_, t_capture, w_end).transpose() * jpl::ToRotation(q_);
   const Eigen::Vector3d p_IinG = p_ + v_ * (t_capture - time_);

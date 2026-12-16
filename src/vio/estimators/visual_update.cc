@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 
 namespace vio {
 namespace {
@@ -75,12 +76,19 @@ Eigen::Matrix3d Estimator::LandmarkJacobian(const Landmark& landmark, const Eige
   return InverseDepthJacobian(landmark.R_BtoG, theta);
 }
 
-std::vector<int> Estimator::CloneStates(int index) {
-  return {index, index + 1, index + 2, index + 3, index + 4, index + 5};
+std::vector<int> Estimator::CloneStates(int index) const {
+  std::vector<int> indices(CloneSize());
+  std::iota(indices.begin(), indices.end(), index);
+  return indices;
 }
 
 std::vector<int> Estimator::TailStates() const {
-  std::vector<int> states{kSensorTimeOffset};
+  std::vector<int> states;
+  if (options_.imu_time_exposures) {
+    states.insert(states.end(), {9, 10, 11});
+    states.push_back(kTimeOffset);
+  }
+  states.push_back(kSensorTimeOffset);
   for (int k = 0; k < CalibrationSize(); ++k) {
     states.push_back(kExtrinsic + k);
   }
@@ -93,53 +101,69 @@ bool Estimator::LinearizeMeasurement(size_t c, const Eigen::Vector3d& bearing, c
   // Residual at the current estimate ([1], Sec. III-D), from the pose of the sensor that saw the ray
   Eigen::Matrix3d R_GtoI;
   Eigen::Vector3d p_IinG;
-  SensorPose(c, bearing, false, R_GtoI, p_IinG);
+  SensorPose(c, camera, bearing, false, R_GtoI, p_IinG);
   const Eigen::Vector3d p_FinI = R_GtoI * (p_FinG - p_IinG);
-  if (camera == 0) {
+  if (options_.imu_time_exposures && camera > 0) {
+    const Eigen::Vector3d point = rig_.ImuToCameraRotation(camera) * p_FinI + rig_.ImuPositionInCamera(camera);
+    m->r = CameraOf(camera).Residual(pixel, CameraOf(camera).Project(point));
+  } else if (camera == 0) {
     m->r = camera_.Residual(pixel, camera_.Project(rig_.R_ItoC * p_FinI + rig_.p_IinC));
   } else {
-    m->r = camera1_.Residual(pixel, camera1_.Project(rig_.R_C0toC1 * (rig_.R_ItoC * p_FinI + rig_.p_IinC) +
-                                                     rig_.p_C0inC1));
+    const RigCamera& k = rig_.cameras[camera - 1];
+    m->r = CameraOf(camera).Residual(
+        pixel, CameraOf(camera).Project(k.R_C0toC * (rig_.R_ItoC * p_FinI + rig_.p_IinC) + k.p_C0inC));
   }
 
   // Jacobians at the first estimates ([3])
   Eigen::Matrix3d R_GtoI_fej;
   Eigen::Vector3d p_IinG_fej;
-  const SensorMotion* motion = SensorPose(c, bearing, true, R_GtoI_fej, p_IinG_fej);
+  double exposure_dt;
+  const SensorMotion* motion = SensorPose(c, camera, bearing, true, R_GtoI_fej, p_IinG_fej, &exposure_dt);
   const Eigen::Vector3d p_FinI_fej = R_GtoI_fej * (p_FinG_fej - p_IinG_fej);
   const Eigen::Vector3d p_FinC_fej = rig_.R_ItoC * p_FinI_fej + rig_.p_IinC;
-  Eigen::Matrix<double, 2, 3> J;  // d pixel / d p_FinC (camera-0 frame)
+  Eigen::Matrix<double, 2, 3> J;   // d pixel / d p_FinC (camera-0 frame)
+  Eigen::Matrix<double, 2, 3> Jk;  // Camera k >= 1: d pixel / d p_Ck
   if (camera == 0) {
     if (!camera_.ProjectionJacobian(p_FinC_fej, &J)) {
       return false;
     }
   } else {
-    // Camera 1: p_C1 = R_C0toC1 p_C0 + p_C0inC1, so d pixel / d p_C0 = (d pixel / d p_C1) R_C0toC1, and every
-    // Jacobian below follows from the camera-0 point as for camera 0
-    Eigen::Matrix<double, 2, 3> J1;
-    if (!camera1_.ProjectionJacobian(rig_.R_C0toC1 * p_FinC_fej + rig_.p_C0inC1, &J1)) {
+    // Camera k: p_Ck = R_C0toCk p_C0 + p_C0inCk, so d pixel / d p_C0 = (d pixel / d p_Ck) R_C0toCk, and every
+    // Jacobian of the states of camera 0 below follows from the camera-0 point as for camera 0
+    const RigCamera& k = rig_.cameras[camera - 1];
+    if (!CameraOf(camera).ProjectionJacobian(k.R_C0toC * p_FinC_fej + k.p_C0inC, &Jk)) {
       return false;
     }
-    J = J1 * rig_.R_C0toC1;
+    J = Jk * k.R_C0toC;
   }
   // R_GtoI = Exp(-dtheta) R_GtoI_hat turns p_FinI by [p_FinI]x dtheta; the IMU position enters with the opposite sign
   // of the point
   const Eigen::Matrix<double, 2, 3> d_theta = J * rig_.R_ItoC * Skew(p_FinI_fej);
   m->H_point = J * (rig_.R_ItoC * R_GtoI_fej);
   const Eigen::Matrix<double, 2, 3> d_position = -m->H_point;
+  Eigen::Vector2d H_time = Eigen::Vector2d::Zero();  // w.r.t. the time offset of the later exposure
   if (motion == nullptr) {
     m->H_clone << d_theta, d_position;
-    m->H_sensor.setZero();
   } else {
-    // Sensor 1: theta(1) = R_{I(1) <- I(0)} theta(clone) + w_1 ddt, p(1) = p(clone) + v ddt
+    // Later exposure: theta(1) = R_{I(1) <- I(0)} theta(clone) + w_1 ddt, p(1) = p(clone) + v ddt
     m->H_clone << d_theta * motion->R_back_to_front.transpose(), d_position;
-    m->H_sensor = d_theta * motion->w_back + d_position * clones_[c].v;
+    H_time = d_theta * motion->w_back + d_position * (options_.imu_time_exposures ? clones_[c].v_fej : clones_[c].v);
+  }
+  if (options_.imu_time_exposures) {
+    m->H_velocity = d_position * exposure_dt;
+    m->H_gyro_bias = d_theta * motion->d_rotation_d_bias;
+    const bool second_lens = camera == 0 && camera_.SensorOf(bearing) == 1;
+    m->H_sensor = second_lens ? H_time : Eigen::Vector2d(Eigen::Vector2d::Zero());
+    const bool primary_time = (camera == 0 && !second_lens) || (camera > 0 && CameraTimeSize() == 0);
+    m->H_primary = primary_time ? H_time : Eigen::Vector2d(Eigen::Vector2d::Zero());
+  } else {
+    m->H_sensor = (camera == 0) ? H_time : Eigen::Vector2d(Eigen::Vector2d::Zero());
   }
 
   // Calibration: p_C = Exp(-dphi) R_ItoC p_I + p_IinC + dp, so d p_C / d dphi = [R_ItoC p_I]x and d p_C / d dp = I;
   // then the online parameters of the camera model
   m->H_calibration = Eigen::MatrixXd::Zero(2, CalibrationSize());
-  if (ExtrinsicSize() > 0) {
+  if (ExtrinsicSize() > 0 && (!options_.imu_time_exposures || camera == 0 || CameraExtrinsicSize() == 0)) {
     m->H_calibration.leftCols<3>() = J * Skew(rig_.R_ItoC * p_FinI_fej);
     m->H_calibration.middleCols<3>(3) = J;
   }
@@ -149,17 +173,41 @@ bool Estimator::LinearizeMeasurement(size_t c, const Eigen::Vector3d& bearing, c
     camera_.Project(p_FinC_fej, d_params.data());
     m->H_calibration.middleCols(ExtrinsicSize(), CameraParamSize()) = d_params.leftCols(CameraParamSize());
   }
+  if (camera > 0) {
+    // Camera k: p_Ck = Exp(-dphi_k) R_C0toCk p_C0 + p_C0inCk + dp_k, so d p_Ck / d dphi_k = [R_C0toCk p_C0]x and
+    // d p_Ck / d dp_k = I; then its time offset
+    const int column = CameraStates(camera);
+    if (CameraExtrinsicSize() > 0) {
+      const Eigen::Vector3d rotated = options_.imu_time_exposures
+                                          ? (rig_.ImuToCameraRotation(camera) * p_FinI_fej).eval()
+                                          : (rig_.cameras[camera - 1].R_C0toC * p_FinC_fej).eval();
+      m->H_calibration.middleCols<3>(column) = Jk * Skew(rotated);
+      m->H_calibration.middleCols<3>(column + 3) = Jk;
+    }
+    if (CameraTimeSize() > 0) {
+      m->H_calibration.block<2, 1>(0, column + CameraExtrinsicSize()) = H_time;
+    }
+  }
+  if (options_.imu_time_exposures && exposure_dt != 0.0) {
+    const int slot = camera == 0 ? camera_.SensorOf(bearing) : camera + 1;
+    nonzero_exposure_rows_[slot] += 2;
+  }
   return true;
 }
 
 CameraPose Estimator::CameraPoseOf(int camera, const Eigen::Matrix3d& R_GtoI, const Eigen::Vector3d& p_IinG) const {
+  if (options_.imu_time_exposures && camera > 0) {
+    const Eigen::Matrix3d rotation = rig_.ImuToCameraRotation(camera) * R_GtoI;
+    return {rotation, p_IinG - rotation.transpose() * rig_.ImuPositionInCamera(camera)};
+  }
   const Eigen::Matrix3d R_GtoC = rig_.R_ItoC * R_GtoI;
   if (camera == 0) {
     return {R_GtoC, p_IinG - R_GtoC.transpose() * rig_.p_IinC};
   }
-  // Camera 1: p_C1 = R_C0toC1 (R_GtoC (p - p_IinG) + p_IinC) + p_C0inC1 is zero at its center
-  const Eigen::Matrix3d R_GtoC1 = rig_.R_C0toC1 * R_GtoC;
-  return {R_GtoC1, p_IinG - R_GtoC1.transpose() * (rig_.R_C0toC1 * rig_.p_IinC + rig_.p_C0inC1)};
+  // Camera k: p_Ck = R_C0toCk (R_GtoC (p - p_IinG) + p_IinC) + p_C0inCk is zero at its center
+  const RigCamera& k = rig_.cameras[camera - 1];
+  const Eigen::Matrix3d R_GtoCk = k.R_C0toC * R_GtoC;
+  return {R_GtoCk, p_IinG - R_GtoCk.transpose() * (k.R_C0toC * rig_.p_IinC + k.p_C0inC)};
 }
 
 bool Estimator::LinearizeTrack(const Track& track, const Eigen::Vector3d& p_FinG, TrackSystem* system) const {
@@ -197,8 +245,17 @@ bool Estimator::LinearizeTrack(const Track& track, const Eigen::Vector3d& p_FinG
     system->r.segment<2>(2 * k) = m.r;
     system->H_f.block<2, 3>(2 * k, 0) = m.H_point;
     system->H_x.block<2, 6>(2 * k, column_of[clone_of[k]]) = m.H_clone;
-    system->H_x.block<2, 1>(2 * k, tail_column) = m.H_sensor;
-    system->H_x.block(2 * k, tail_column + 1, 2, CalibrationSize()) = m.H_calibration;
+    if (options_.imu_time_exposures) {
+      system->H_x.block<2, 3>(2 * k, column_of[clone_of[k]] + 6) = m.H_velocity;
+    }
+    int time_column = tail_column;
+    if (options_.imu_time_exposures) {
+      system->H_x.block<2, 3>(2 * k, time_column) = m.H_gyro_bias;
+      time_column += 3;
+      system->H_x.block<2, 1>(2 * k, time_column++) = m.H_primary;
+    }
+    system->H_x.block<2, 1>(2 * k, time_column) = m.H_sensor;
+    system->H_x.block(2 * k, time_column + 1, 2, CalibrationSize()) = m.H_calibration;
   }
   return true;
 }
@@ -235,7 +292,7 @@ bool Estimator::TriangulateTrack(Track& track, TrackReport& report, Eigen::Vecto
       if (clones_[c].t == track.times[i]) {
         Eigen::Matrix3d R_GtoI;
         Eigen::Vector3d p_IinG;
-        SensorPose(c, track.bearings[i], false, R_GtoI, p_IinG);
+        SensorPose(c, track.cameras[i], track.bearings[i], false, R_GtoI, p_IinG);
         poses.push_back(CameraPoseOf(track.cameras[i], R_GtoI, p_IinG));
         break;
       }
@@ -395,8 +452,9 @@ bool Estimator::UpdateLandmarks() {
     const bool observed = it != tracks_.end() && !it->second.times.empty() && it->second.times.back() == clone.t;
     const bool behind = landmark.theta(2) <= 0.0;
     if (!observed || behind) {
-      // A lost landmark stays in the state for a while (dormant), so that it can be found again by prediction
-      if (!observed && !behind && options_.landmark_dormant_time > 0.0 &&
+      // A lost landmark stays in the state for a while (dormant), so that it can be found again by prediction (in
+      // camera 0, where lost landmarks are searched)
+      if (!observed && !behind && landmark.camera == 0 && options_.landmark_dormant_time > 0.0 &&
           clone.t - landmark.last_seen <= options_.landmark_dormant_time) {
         landmark.dormant = true;
         statistics_.landmarks_dormant++;
@@ -425,7 +483,8 @@ bool Estimator::UpdateLandmarks() {
     const Eigen::Vector3d p_FinG = LandmarkPosition(landmark, landmark.theta);
     report.point = p_FinG;
 
-    // Measurements of this image: camera 0, then camera 1 of a stereo rig; each has its own chi-square gate
+    // Measurements of this image: the camera that tracks the feature, then the other cameras that see it; each has
+    // its own chi-square gate
     const Track& track = it->second;
     size_t first = track.times.size() - 1;
     while (first > 0 && track.times[first - 1] == clone.t) {
@@ -444,8 +503,8 @@ bool Estimator::UpdateLandmarks() {
       MeasurementJacobian m;
       if (!LinearizeMeasurement(newest, track.bearings[i], track.pixels[i], p_FinG, p_FinG_fej, &m,
                                 track.cameras[i])) {
-        // Camera 0 decides about the landmark; a camera-1 measurement is only skipped
-        projection_failed = projection_failed || track.cameras[i] == 0;
+        // The tracking camera decides about the landmark; a measurement of another camera is only skipped
+        projection_failed = projection_failed || i == first;
         if (projection_failed) {
           break;
         }
@@ -453,8 +512,18 @@ bool Estimator::UpdateLandmarks() {
       }
       Eigen::MatrixXd H(2, static_cast<Eigen::Index>(states.size()));
       H.leftCols<6>() = m.H_clone;
-      H.middleCols<3>(6) = m.H_point * LandmarkJacobian(landmark, landmark.theta_fej);
-      H.col(9) = m.H_sensor;
+      if (options_.imu_time_exposures) {
+        H.middleCols<3>(6) = m.H_velocity;
+      }
+      const int clone_size = CloneSize();
+      H.middleCols<3>(clone_size) = m.H_point * LandmarkJacobian(landmark, landmark.theta_fej);
+      int time_column = clone_size + 3;
+      if (options_.imu_time_exposures) {
+        H.middleCols<3>(time_column) = m.H_gyro_bias;
+        time_column += 3;
+        H.col(time_column++) = m.H_primary;
+      }
+      H.col(time_column) = m.H_sensor;
       H.rightCols(CalibrationSize()) = m.H_calibration;
       Eigen::Matrix2d S = H * P_(states, states) * H.transpose();
       S.diagonal().array() += sigma2;
@@ -464,9 +533,9 @@ bool Estimator::UpdateLandmarks() {
         continue;
       }
       Eigen::Matrix<double, 2, Eigen::Dynamic> H_shared_row(2, num_shared);
-      H_shared_row << H.leftCols<6>(), H.rightCols(num_shared - 6);
+      H_shared_row << H.leftCols(clone_size), H.rightCols(num_shared - clone_size);
       H_shared_rows.push_back(std::move(H_shared_row));
-      H_own_rows.push_back(H.middleCols<3>(6));
+      H_own_rows.push_back(H.middleCols<3>(clone_size));
       own_index.push_back(landmark.index);
       r_rows.push_back(m.r);
       ++accepted;
@@ -622,6 +691,7 @@ bool Estimator::InitializeLandmarks(const std::vector<int>& ids) {
     P_.swap(augmented);
 
     landmark.index = n;
+    landmark.camera = track.cameras.front();  // The first measurement of an image is the tracking camera's
     landmark.last_seen = newest.t;
     landmark.t_init = newest.t;
     landmarks_[id] = landmark;

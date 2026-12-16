@@ -57,10 +57,22 @@ its azimuth: `x_d = theta_d X / r`, `y_d = theta_d Y / r`, `u = fx x_d + cx`, `v
 degrees are imaged as long as the lens sees them. The ray of a pixel inverts the polynomial by Newton steps; the image
 scale is `sqrt(fx fy)`. One sensor; the image does not wrap.
 
+## Omnidirectional with radial-tangential distortion (`OMNIDIRECTIONAL_RADTAN`)
+
+Parameters `[fx, fy, cx, cy, xi, k1, k2, p1, p2]`, all calibrated. A point is projected onto the unit sphere,
+`P_s = P / |P|`, and from there through a center at the distance `xi` behind the sphere center (the mirror parameter):
+`x = X_s / (Z_s + xi)`, `y = Y_s / (Z_s + xi)`; then the distortion of `PINHOLE_RADTAN` and `u = fx x_d + cx`,
+`v = fy y_d + cy`. `xi = 0` is the pinhole projection. A point is imaged while the projection is one to one:
+`Z_s > -1 / xi` for `xi > 1`, else `Z_s > -xi` (beyond 90 degrees from the axis for `xi > 0`). The ray of a pixel
+inverts the distortion by Gauss-Newton and lifts the point back to the sphere; the image scale is
+`sqrt(fx fy) / (1 + xi)`. One sensor; the image does not wrap. A calibration given as `gamma1, gamma2, u0, v0, xi`
+is `fx = gamma1`, `fy = gamma2`, `cx = u0`, `cy = v0`.
+
 ## Adding a model
 
 1. A struct `XxxCameraModel : public CameraModelBase<XxxCameraModel>` with the members above, in its own header and
    source file under `src/vio/sensor/`.
 2. A value in `enum class CameraModelId` and a line `ON_CAMERA_MODEL(XxxCameraModel)` in `ALL_CAMERA_MODELS`.
-3. Its source file in `CMakeLists.txt`, and checks that `Project(Unproject(pixel))` returns the pixel and that the
-   derivatives w.r.t. the point and the parameters match central differences.
+3. Its source file in `CMakeLists.txt`, and a camera in `scripts/tests/check_camera_model.cc`, which checks that
+   `Project(Unproject(pixel))` returns the pixel and that the derivatives w.r.t. the point and the parameters match
+   central differences (`cmake --build build --target check_camera_model && build/bin/check_camera_model`).

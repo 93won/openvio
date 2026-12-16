@@ -38,6 +38,10 @@ struct PinholeRadtanCameraModel : public CameraModelBase<PinholeRadtanCameraMode
   // No online corrections: the calibrated parameters
   static void PlainParams(double* params) { (void)params; }
 
+  // Distorted normalized point of (x, y) with k = [k1, k2, p1, p2], and its derivative d (x_d, y_d) / d (x, y)
+  // (null: not computed); shared with the other models that use this distortion
+  static Eigen::Vector2d Distort(const double* k, double x, double y, Eigen::Matrix2d* J);
+
   // ============ Estimation (double precision) ============
 
   /**

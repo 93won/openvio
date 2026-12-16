@@ -14,15 +14,25 @@
  * and back lens). Sensor 0 looks along +z of the camera frame, sensor 1 along -z. The time offsets and the
  * extrinsics are estimated online by the estimator, which keeps its current Rig.
  *
- * A stereo rig adds a second camera (camera 1), exposed with camera 0 and fixed to it by its calibration: a point
- * moves with the camera-0 extrinsics into camera 0, then by (R_C0toC1, p_C0inC1) into camera 1.
+ * A rig of several cameras adds cameras 1, 2, ..., each tied to camera 0 by its calibration: a point moves with the
+ * camera-0 extrinsics into camera 0, then by (R_C0toC, p_C0inC) into the camera. A camera is exposed its time offset
+ * after camera 0.
  */
 
 #pragma once
 
 #include <Eigen/Core>
 
+#include <vector>
+
 namespace vio {
+
+// Camera k >= 1 of a rig, relative to camera 0: p_Ck = R_C0toC p_C0 + p_C0inC
+struct RigCamera {
+  Eigen::Matrix3d R_C0toC = Eigen::Matrix3d::Identity();  // Rotation camera 0 -> camera
+  Eigen::Vector3d p_C0inC = Eigen::Vector3d::Zero();      // Camera-0 center in the camera frame [m]
+  double time_offset = 0.0;                               // Exposure minus the camera-0 exposure [s]
+};
 
 struct Rig {
   Eigen::Matrix3d R_ItoC = Eigen::Matrix3d::Identity();  // Rotation IMU -> camera
@@ -30,8 +40,18 @@ struct Rig {
   double clock_offset = 0.0;          // IMU clock minus camera clock: t_imu = t_cam + clock_offset [s] (fixed)
   double time_offset = 0.0;           // Exposure of sensor 0 minus the image time stamp, on the IMU clock [s]
   double sensor_time_offset = 0.0;    // Exposure of sensor 1 minus the exposure of sensor 0 [s]
-  Eigen::Matrix3d R_C0toC1 = Eigen::Matrix3d::Identity();  // Stereo: rotation camera 0 -> camera 1 (fixed)
-  Eigen::Vector3d p_C0inC1 = Eigen::Vector3d::Zero();      // Stereo: camera-0 center in the camera-1 frame [m] (fixed)
+  std::vector<RigCamera> cameras;     // Cameras 1, 2, ...: cameras[k - 1] is camera k
+
+  Eigen::Matrix3d ImuToCameraRotation(int camera) const {
+    if (camera == 0) return R_ItoC;
+    return cameras[camera - 1].R_C0toC * R_ItoC;
+  }
+
+  Eigen::Vector3d ImuPositionInCamera(int camera) const {
+    if (camera == 0) return p_IinC;
+    const RigCamera& k = cameras[camera - 1];
+    return k.R_C0toC * p_IinC + k.p_C0inC;
+  }
 };
 
 }  // namespace vio

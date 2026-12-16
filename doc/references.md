@@ -32,6 +32,7 @@ Methods used in the code and the papers they follow. Each file also lists its re
 | `feature/feature_tracker.h` | pyramidal optical flow (OpenCV) | [Lucas 1981] |
 | `sensor/pinhole_radtan_camera_model.cc` | pinhole projection with radial and decentering (tangential) distortion | [Brown 1966], [Brown 1971] |
 | `sensor/fisheye_equidistant_camera_model.cc` | equidistant fisheye projection with a polynomial in the incidence angle | [Kannala 2006] |
+| `sensor/omnidirectional_radtan_camera_model.cc` | projection through a unit sphere with a mirror parameter, radial and tangential distortion | [Mei 2007], [Brown 1966], [Brown 1971] |
 
 ## Papers
 
@@ -56,6 +57,7 @@ Methods used in the code and the papers they follow. Each file also lists its re
 | [Lucas 1981] | B. D. Lucas, T. Kanade, "An Iterative Image Registration Technique with an Application to Stereo Vision", IJCAI 1981 |
 | [Marquardt 1963] | D. W. Marquardt, "An Algorithm for Least-Squares Estimation of Nonlinear Parameters", SIAM J. Appl. Math. 11(2), 1963 |
 | [Maybeck 1979] | P. S. Maybeck, "Stochastic Models, Estimation, and Control", Vol. 1, Academic Press, 1979 |
+| [Mei 2007] | C. Mei, P. Rives, "Single View Point Omnidirectional Camera Calibration from Planar Grids", ICRA 2007 |
 | [Mourikis 2007] | A. I. Mourikis, S. I. Roumeliotis, "A Multi-State Constraint Kalman Filter for Vision-aided Inertial Navigation", ICRA 2007 |
 | [Shi 1994] | J. Shi, C. Tomasi, "Good Features to Track", CVPR 1994 |
 | [Trawny 2005] | N. Trawny, S. I. Roumeliotis, "Indirect Kalman Filter for 3D Attitude Estimation", Tech. Rep. 2005-002, University of Minnesota, 2005 |
@@ -68,3 +70,4 @@ Methods used in the code and the papers they follow. Each file also lists its re
 | PanoAir | Y. Wu, X. Zhang, Y. Du, T. Zhang, C. Li, S. Chen, G. Zhang, X. Xu, "PanoAir: A Panoramic Visual-Inertial SLAM with Cross-Time Real-World UAV Dataset", arXiv:2604.00852, 2026, https://github.com/YYWumm/PanoAir |
 | EuRoC MAV | M. Burri, J. Nikolic, P. Gohl, T. Schneider, J. Rehder, S. Omari, M. W. Achtelik, R. Siegwart, "The EuRoC micro aerial vehicle datasets", IJRR 35(10), 2016, doi:10.3929/ethz-b-000690084 (data) |
 | TUM-VI | D. Schubert, T. Goll, N. Demmel, V. Usenko, J. Stückler, D. Cremers, "The TUM VI Benchmark for Evaluating Visual-Inertial Odometry", IROS 2018 |
+| UrbanV2X | TAS Lab, The Hong Kong Polytechnic University, "UrbanV2X" (vehicle and roadside sensing in urban roads), https://polyu-taslab.github.io/UrbanV2X/ |

@@ -47,8 +47,8 @@ Eigen::Matrix3d RobustRotation(const std::vector<Eigen::Vector3d>& a, const std:
 
 }  // namespace
 
-StartupCalibration::StartupCalibration(const Camera& camera, const Rig& rig)
-    : camera_(camera), R_ItoC_(rig.R_ItoC), prev_time_(0.0) {}
+StartupCalibration::StartupCalibration(const Camera& camera, const Rig& rig, bool imu_time_exposures)
+    : camera_(camera), R_ItoC_(rig.R_ItoC), imu_time_exposures_(imu_time_exposures), prev_time_(0.0) {}
 
 void StartupCalibration::AddImu(const ImuSample& sample) {
   gyro_.emplace_back(sample.timestamp, sample.gyro);
@@ -64,18 +64,21 @@ void StartupCalibration::AddImage(Timestamp timestamp, const std::vector<PixelOb
     constexpr size_t kMinTracks = 15;
     std::vector<Eigen::Vector3d> now[2], prev[2];
     double angle_sum = 0.0;
+    size_t matched = 0;
     for (const auto& entry : rays) {
       const auto it = prev_rays_.find(entry.first);
       if (it != prev_rays_.end()) {
+        angle_sum += std::acos(std::min(1.0, entry.second.dot(it->second)));
+        ++matched;
         const int sensor = camera_.SensorOf(entry.second);
+        // A track crossing a stitch spans two lens clocks. It cannot constrain either lens's offset alone.
+        if (imu_time_exposures_ && sensor != camera_.SensorOf(it->second)) continue;
         now[sensor].push_back(entry.second);
         prev[sensor].push_back(it->second);
-        angle_sum += std::acos(std::min(1.0, entry.second.dot(it->second)));
       }
     }
 
     // Mean track displacement of the image [rad] (rest check of the accel-bias estimate)
-    const size_t matched = now[0].size() + now[1].size();
     if (matched >= kMinTracks) {
       motion_.emplace_back(timestamp, angle_sum / static_cast<double>(matched));
     }
@@ -97,7 +100,7 @@ void StartupCalibration::AddImage(Timestamp timestamp, const std::vector<PixelOb
   prev_time_ = timestamp;
 }
 
-bool StartupCalibration::EstimateSensorTimeOffsets(double* offset0, double* offset1) const {
+bool StartupCalibration::EstimateSensorTimeOffsets(double* offset0, double* offset1, double prior0, double prior1) const {
   constexpr size_t kMinPairs = 60;       // Two seconds of image pairs
   constexpr double kMaxOffset = 0.060;   // Search range [s]
   constexpr double kStep = 0.0005;       // Grid step [s]
@@ -108,26 +111,36 @@ bool StartupCalibration::EstimateSensorTimeOffsets(double* offset0, double* offs
     return false;
   }
 
-  // Cumulative gyro rotation (sample i held over [t_i, t_i+1)) and the body rotation between two times
+  // In IMU-time mode samples are instantaneous rates. Integrate the linear interpolant up to each exposure.
+  auto interval_rotation = [&](size_t i, double t) {
+    const double dt = t - gyro_[i].first;
+    Eigen::Vector3d rate = gyro_[i].second;
+    if (imu_time_exposures_ && i + 1 < gyro_.size()) {
+      const double duration = gyro_[i + 1].first - gyro_[i].first;
+      if (duration > 0.0) rate += (0.5 * dt / duration) * (gyro_[i + 1].second - gyro_[i].second);
+    }
+    return ExpSO3(rate * dt);
+  };
   std::vector<Eigen::Matrix3d> cumulative(gyro_.size(), Eigen::Matrix3d::Identity());
   for (size_t i = 1; i < gyro_.size(); ++i) {
-    cumulative[i] = cumulative[i - 1] * ExpSO3(gyro_[i - 1].second * (gyro_[i].first - gyro_[i - 1].first));
+    cumulative[i] = cumulative[i - 1] * interval_rotation(i - 1, gyro_[i].first);
   }
   auto rotation_at = [&](double t) -> Eigen::Matrix3d {
     size_t i = std::upper_bound(gyro_.begin(), gyro_.end(), t,
                                 [](double x, const std::pair<double, Eigen::Vector3d>& s) { return x < s.first; }) -
                gyro_.begin();
     i = (i == 0) ? 0 : i - 1;
-    return cumulative[i] * ExpSO3(gyro_[i].second * (t - gyro_[i].first));
+    return cumulative[i] * interval_rotation(i, t);
   };
   auto gyro_theta = [&](double t0, double t1) { return LogSO3(rotation_at(t0).transpose() * rotation_at(t1)); };
 
   double offsets[2] = {0.0, 0.0};
   for (int sensor = 0; sensor < camera_.NumSensors(); ++sensor) {
+    const double prior = sensor == 0 ? prior0 : prior1;
     std::vector<const SensorRotation*> pairs;
     for (const auto& rotation : rotations_) {
-      if (rotation.valid[sensor] && rotation.t0 > gyro_.front().first + kMaxOffset &&
-          rotation.t1 < gyro_.back().first - kMaxOffset) {
+      if (rotation.valid[sensor] && rotation.t0 + prior > gyro_.front().first + kMaxOffset &&
+          rotation.t1 + prior < gyro_.back().first - kMaxOffset) {
         pairs.push_back(&rotation);
       }
     }
@@ -135,10 +148,10 @@ bool StartupCalibration::EstimateSensorTimeOffsets(double* offset0, double* offs
       return false;
     }
 
-    // Pairs with a residual above 5x the median at dt = 0 are outliers
+    // Pairs with a residual above 5x the median at the configured offset are outliers.
     std::vector<double> r0;
     for (const SensorRotation* p : pairs) {
-      r0.push_back((gyro_theta(p->t0, p->t1) - p->theta[sensor]).norm());
+      r0.push_back((gyro_theta(p->t0 + prior, p->t1 + prior) - p->theta[sensor]).norm());
     }
     std::vector<double> sorted = r0;
     std::nth_element(sorted.begin(), sorted.begin() + static_cast<long>(sorted.size() / 2), sorted.end());
@@ -156,10 +169,16 @@ bool StartupCalibration::EstimateSensorTimeOffsets(double* offset0, double* offs
         if (r0[k] > gate) {
           continue;
         }
-        e.push_back(gyro_theta(pairs[k]->t0 + dt, pairs[k]->t1 + dt) - pairs[k]->theta[sensor]);
+        e.push_back(gyro_theta(pairs[k]->t0 + (prior + dt), pairs[k]->t1 + (prior + dt)) - pairs[k]->theta[sensor]);
         d.push_back(pairs[k]->t1 - pairs[k]->t0);
-        sum += e.back();
-        sum_t += d.back();
+        if (imu_time_exposures_) {
+          // Least squares for angle residual = gyro bias * interval, including irregular frame intervals.
+          sum += d.back() * e.back();
+          sum_t += d.back() * d.back();
+        } else {
+          sum += e.back();
+          sum_t += d.back();
+        }
       }
       const Eigen::Vector3d bias = sum / sum_t;
       double cost = 0.0;
@@ -183,6 +202,7 @@ bool StartupCalibration::EstimateSensorTimeOffsets(double* offset0, double* offs
     const double sigma = std::sqrt(2.0 * variance / curvature);
     offsets[sensor] = -kMaxOffset + kStep * static_cast<double>(j) +
                       0.5 * kStep * (costs[j - 1] - costs[j + 1]) / (costs[j + 1] - 2.0 * costs[j] + costs[j - 1]);
+    offsets[sensor] += prior;
     if (!(sigma < kMaxSigma)) {
       return false;
     }

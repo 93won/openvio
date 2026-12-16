@@ -19,6 +19,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
@@ -109,9 +110,35 @@ void OnlineOdometry::AddImage(const Stamp& stamp, const cv::Mat& gray) {
 
 void OnlineOdometry::AddImage1(const Stamp& stamp, const cv::Mat& gray) {
   std::lock_guard<std::mutex> lock(mutex_);
-  images1_[stamp.Nanoseconds()] = gray;
-  latest_image1_ = std::max(latest_image1_, stamp.Nanoseconds());
+  int64_t key = stamp.Nanoseconds();
+  if (stereo() && options_.estimator.imu_time_exposures) {
+    // Queue on the camera-0 clock for pairing. The estimator still receives the original right stamp.
+    key += std::llround(options_.rig.cameras.front().time_offset * 1e9);
+  }
+  images1_[key] = {stamp, gray};
+  latest_image1_ = std::max(latest_image1_, key);
   wake_.notify_one();
+}
+
+OnlineOdometry::RightImages::const_iterator OnlineOdometry::RightImage() const {
+  const int64_t t = images_.front().stamp.Nanoseconds();
+  if (!options_.estimator.imu_time_exposures || images1_.empty()) {
+    return images1_.find(t);
+  }
+  // One right exposure per left frame, using the nearest stamp within its half-frame boundaries.
+  auto right = images1_.lower_bound(t);
+  if (right != images1_.begin() &&
+      (right == images1_.end() || t - std::prev(right)->first <= right->first - t)) {
+    --right;
+  }
+  const int64_t delta = right->first - t;
+  if (delta == 0) {
+    return right;
+  }
+  const int64_t before = previous_image0_ != INT64_MIN ? t - previous_image0_ : 0;
+  const int64_t after = images_.size() > 1 ? images_[1].stamp.Nanoseconds() - t : 0;
+  const int64_t period = (delta < 0 && before > 0) || after == 0 ? before : after;
+  return std::abs(delta) <= period / 2 ? right : images1_.end();
 }
 
 bool OnlineOdometry::ReadyLocked() const {
@@ -124,11 +151,22 @@ bool OnlineOdometry::ReadyLocked() const {
     return true;
   }
   const Stamp& stamp = images_.front().stamp;
-  if (options_.IsStereo() && latest_image1_ < stamp.Nanoseconds()) {
+  if (stereo() && latest_image1_ < stamp.Nanoseconds()) {
     return false;
   }
-  return !imu_.empty() &&
-         odometry_->ToCameraClock(imu_.back().sample.timestamp) > odometry_->CaptureTime(stamp.Seconds());
+  std::vector<vio::Timestamp> other_times;
+  if (stereo() && options_.estimator.imu_time_exposures) {
+    if (images_.size() < 2 && !images1_.count(stamp.Nanoseconds())) {
+      return false;
+    }
+    const auto right = RightImage();
+    if (right != images1_.end()) {
+      other_times.push_back(right->second.stamp.Seconds());
+    }
+  }
+  const double capture = odometry_->CaptureTime(stamp.Seconds(), other_times, {!other_times.empty()});
+  return (options_.estimator.imu_time_exposures && last_imu_time_ > capture) ||
+         (!imu_.empty() && odometry_->ImuSampleTime(imu_.back().sample.timestamp) > capture);
 }
 
 void OnlineOdometry::Run() {
@@ -139,37 +177,43 @@ void OnlineOdometry::Run() {
       return;  // Stopping with no image left
     }
     const ImageEntry entry = images_.front();
-    images_.pop_front();
     const double image_time = entry.stamp.Seconds();
+    cv::Mat image1;
+    std::vector<vio::Timestamp> other_times;
+    if (stereo()) {
+      const auto right = RightImage();
+      RightImages::const_iterator used = images1_.upper_bound(entry.stamp.Nanoseconds());
+      if (right != images1_.end()) {
+        image1 = right->second.gray;
+        if (options_.estimator.imu_time_exposures) {
+          other_times.push_back(right->second.stamp.Seconds());
+        }
+        used = std::next(right);
+      }
+      images1_.erase(images1_.cbegin(), used);
+    }
+    previous_image0_ = entry.stamp.Nanoseconds();
+    images_.pop_front();
 
     // IMU up to the first sample past the exposure, as the offline tool adds it
-    while (!imu_.empty()) {
+    const double capture = odometry_->CaptureTime(image_time, other_times, {!image1.empty()});
+    while (!imu_.empty() && (!options_.estimator.imu_time_exposures || last_imu_time_ <= capture)) {
       const vio::ImuSample sample = imu_.front().sample;
       imu_.pop_front();
       odometry_->AddImu(sample);
-      if (odometry_->ToCameraClock(sample.timestamp) > odometry_->CaptureTime(image_time)) {
+      last_imu_time_ = odometry_->ImuSampleTime(sample.timestamp);
+      if (last_imu_time_ > capture) {
         break;
       }
     }
 
-    // Camera-1 image of the same time stamp; older ones are never used
-    cv::Mat image1;
-    if (options_.IsStereo()) {
-      const int64_t key = entry.stamp.Nanoseconds();
-      const auto it = images1_.find(key);
-      if (it != images1_.end()) {
-        image1 = it->second;
-      }
-      images1_.erase(images1_.begin(), images1_.upper_bound(key));
-    }
-
     lock.unlock();
-    Process(entry, image1);
+    Process(entry, image1, other_times);
     lock.lock();
   }
 }
 
-void OnlineOdometry::Process(const ImageEntry& entry, cv::Mat image1) {
+void OnlineOdometry::Process(const ImageEntry& entry, cv::Mat image1, const std::vector<vio::Timestamp>& other_times) {
   if (failed_) {
     return;
   }
@@ -177,10 +221,13 @@ void OnlineOdometry::Process(const ImageEntry& entry, cv::Mat image1) {
   if (image.cols != options_.camera.width || image.rows != options_.camera.height) {
     cv::resize(image, image, cv::Size(options_.camera.width, options_.camera.height));
   }
-  if (!image1.empty() && (image1.cols != options_.camera1.width || image1.rows != options_.camera1.height)) {
-    cv::resize(image1, image1, cv::Size(options_.camera1.width, options_.camera1.height));
+  if (!image1.empty()) {
+    const vio::Camera& camera1 = options_.other_cameras[0];
+    if (image1.cols != camera1.width || image1.rows != camera1.height) {
+      cv::resize(image1, image1, cv::Size(camera1.width, camera1.height));
+    }
   }
-  if (!odometry_->ProcessImage(entry.stamp.Seconds(), image, index_++, image1)) {
+  if (!odometry_->ProcessImage(entry.stamp.Seconds(), image, index_++, {image1}, other_times)) {
     LOG_ERROR("Odometry stopped at image {}: {}", index_ - 1, odometry_->failure());
     failed_ = true;
     return;
@@ -205,7 +252,16 @@ void OnlineOdometry::Process(const ImageEntry& entry, cv::Mat image1) {
          << ' ' << q.z() << ' ' << q.w() << '\n';
   }
   if (callback_) {
-    callback_(entry.stamp, image, *odometry_, pose);
+    Stamp stamp = entry.stamp;
+    if (options_.estimator.imu_time_exposures && options_.rig.clock_offset != 0.0) {
+      const int64_t ns = stamp.Nanoseconds() + std::llround(options_.rig.clock_offset * 1e9);
+      stamp.sec = ns / 1000000000LL;
+      if (ns % 1000000000LL < 0) {
+        --stamp.sec;
+      }
+      stamp.nanosec = static_cast<uint32_t>(ns - stamp.sec * 1000000000LL);
+    }
+    callback_(stamp, image, *odometry_, pose);
   }
 }
 

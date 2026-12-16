@@ -11,9 +11,9 @@
  * This project is released under the MIT License.
  *
  * YAML sections: camera, imu, rig, feature_tracker, landmark_tracker, initializer, estimator (with
- * estimator.triangulation); camera1 (with rig.imu_from_camera1) makes a stereo rig. A key missing from the file keeps
- * its default. An override "--section.key=value" replaces a key and is parsed by the same YAML reader as the file (the
- * same number for the same text); an unknown key fails.
+ * estimator.triangulation); camera1, camera2, ... (with rig.imu_from_camera1, ...) add cameras. A key missing from
+ * the file keeps its default. An override "--section.key=value" replaces a key and is parsed by the same YAML reader
+ * as the file (the same number for the same text); an unknown key fails.
  */
 
 #pragma once

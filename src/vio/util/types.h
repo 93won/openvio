@@ -35,11 +35,18 @@ struct ImuNoise {
   double accel_walk = 0.0;  // Accelerometer random walk [m/s^3/sqrt(Hz)]
 };
 
+// One GPS position (IMU clock) in a local metric frame with z up (x east, y north)
+struct GpsSample {
+  Timestamp timestamp = 0.0;
+  Eigen::Vector3d position = Eigen::Vector3d::Zero();  // Antenna position [m]
+  double sigma = 0.0;                                   // Standard deviation of every axis [m]
+};
+
 // Observation of a feature track in an image
 struct PixelObservation {
   int id = -1;                                      // Track id
   Eigen::Vector2d pixel = Eigen::Vector2d::Zero();  // Pixel coordinates [u, v]
-  int camera = 0;                                   // Camera of the pixel: 0, or 1 (second camera of a stereo rig)
+  int camera = 0;                                   // Camera of the pixel (0, or 1, 2, ... of a rig of several cameras)
 };
 
 }  // namespace vio

@@ -330,14 +330,15 @@ bool FeatureTrackerOptions::Check() const {
   return true;
 }
 
-FeatureTracker::FeatureTracker(const FeatureTrackerOptions& options, const Camera& camera)
+FeatureTracker::FeatureTracker(const FeatureTrackerOptions& options, const Camera& camera, int first_id, int id_step)
     : options_(options),
       camera_(camera),
       max_features_(options.max_features),
       lk_window_size_(options.window_size, options.window_size),
       lk_criteria_(cv::TermCriteria::EPS | cv::TermCriteria::COUNT, options.max_iterations, options.epsilon),
       lk_min_eig_threshold_(1e-4),  // OpenCV default
-      next_feature_id_(0) {
+      next_feature_id_(first_id),
+      id_step_(id_step) {
   // Detection mask: polar bands, then the mask rectangles
   const int width = camera_.width;
   const int height = camera_.height;
@@ -401,7 +402,8 @@ void FeatureTracker::TrackFeatures(Frame* frame, const Frame* previous) {
   if (previous == nullptr || previous->features().empty()) {
     const std::vector<cv::Point2f> detected = DetectFeatures(current_image, cv::Mat());
     for (const auto& pt : detected) {
-      auto feature = std::make_shared<Feature>(next_feature_id_++, pt);
+      auto feature = std::make_shared<Feature>(next_feature_id_, pt);
+      next_feature_id_ += id_step_;
       feature->ray = camera_.PixelToRay(pt);
       frame->AddFeature(feature);
     }
@@ -474,7 +476,8 @@ void FeatureTracker::TrackFeatures(Frame* frame, const Frame* previous) {
     const cv::Mat mask = CreateDetectionMask(frame->features());
     const std::vector<cv::Point2f> new_points = DetectFeatures(current_image, mask);
     for (const auto& pt : new_points) {
-      auto feature = std::make_shared<Feature>(next_feature_id_++, pt);
+      auto feature = std::make_shared<Feature>(next_feature_id_, pt);
+      next_feature_id_ += id_step_;
       feature->ray = camera_.PixelToRay(pt);
       frame->AddFeature(feature);
     }
@@ -816,18 +819,15 @@ void FeatureTracker::LimitFeaturesPerCell(Frame* frame) const {
   frame->LimitFeaturesPerCell();
 }
 
-void FeatureTracker::EnableStereo(const Camera& camera1, const Eigen::Matrix3d& R_C0toC1,
-                                  const Eigen::Vector3d& p_C0inC1) {
-  stereo_ = true;
-  camera1_ = camera1;
-  R_C0toC1_ = R_C0toC1.cast<float>();
-  p_C0inC1_ = p_C0inC1.cast<float>();
-}
-
-std::vector<PixelObservation> FeatureTracker::MatchStereo(const Frame& frame, const cv::Mat& image1) const {
+std::vector<PixelObservation> FeatureTracker::MatchCamera(const Frame& frame, const cv::Mat& image1, int index,
+                                                          const Camera& camera1, const Eigen::Matrix3d& R_to_other,
+                                                          const Eigen::Vector3d& p_in_other) const {
+  // Below, camera 0 is this camera and camera 1 the other one
+  const Eigen::Matrix3f R_C0toC1 = R_to_other.cast<float>();
+  const Eigen::Vector3f p_C0inC1 = p_in_other.cast<float>();
   std::vector<PixelObservation> matches;
   const auto& features = frame.features();
-  if (!stereo_ || features.empty() || prev_pyramid_index_ != frame.index()) {
+  if (features.empty() || prev_pyramid_index_ != frame.index()) {
     return matches;
   }
 
@@ -837,10 +837,10 @@ std::vector<PixelObservation> FeatureTracker::MatchStereo(const Frame& frame, co
   std::vector<cv::Point2f> points1;
   points0.reserve(features.size());
   points1.reserve(features.size());
-  const cv::Rect2f image_rect(0.0f, 0.0f, static_cast<float>(camera1_.width), static_cast<float>(camera1_.height));
+  const cv::Rect2f image_rect(0.0f, 0.0f, static_cast<float>(camera1.width), static_cast<float>(camera1.height));
   for (const auto& feature : features) {
     points0.push_back(feature->pixel);
-    const cv::Point2f guess = camera1_.RayToPixel(R_C0toC1_ * feature->ray);
+    const cv::Point2f guess = camera1.RayToPixel(R_C0toC1 * feature->ray);
     points1.push_back((std::isfinite(guess.x) && std::isfinite(guess.y) && image_rect.contains(guess)) ? guess
                                                                                                          : feature->pixel);
   }
@@ -860,19 +860,19 @@ std::vector<PixelObservation> FeatureTracker::MatchStereo(const Frame& frame, co
   // Epipolar plane in camera 1: through its center, the camera-0 center p_C0inC1 and the camera-0 ray turned into
   // camera 1; the match ray may leave it by the angle of stereo_max_epipolar_error pixels
   const float max_sin = static_cast<float>(
-      std::sin(options_.stereo_max_epipolar_error / camera1_.PixelsPerRadian()));
+      std::sin(options_.stereo_max_epipolar_error / camera1.PixelsPerRadian()));
   matches.reserve(features.size());
   for (size_t i = 0; i < features.size(); ++i) {
-    if (!status[i] || !back_status[i] || !camera1_.IsTrackable(points1[i])) {
+    if (!status[i] || !back_status[i] || !camera1.IsTrackable(points1[i])) {
       continue;
     }
     if (options_.max_forward_backward_error > 0.0 &&
         cv::norm(back[i] - points0[i]) > options_.max_forward_backward_error) {
       continue;
     }
-    const Eigen::Vector3f ray1 = camera1_.PixelToRay(points1[i]);
-    const Eigen::Vector3f a = R_C0toC1_ * features[i]->ray;
-    const Eigen::Vector3f normal = p_C0inC1_.cross(a);
+    const Eigen::Vector3f ray1 = camera1.PixelToRay(points1[i]);
+    const Eigen::Vector3f a = R_C0toC1 * features[i]->ray;
+    const Eigen::Vector3f normal = p_C0inC1.cross(a);
     if (normal.norm() < 1e-6f || std::abs(normal.normalized().dot(ray1)) > max_sin) {
       continue;
     }
@@ -883,13 +883,13 @@ std::vector<PixelObservation> FeatureTracker::MatchStereo(const Frame& frame, co
     const float bb = ray1.dot(ray1);
     const float det = aa * bb - ab * ab;
     if (det > 1e-9f) {
-      const float s = (ab * ray1.dot(p_C0inC1_) - bb * a.dot(p_C0inC1_)) / det;
-      const float u = (aa * ray1.dot(p_C0inC1_) - ab * a.dot(p_C0inC1_)) / det;
+      const float s = (ab * ray1.dot(p_C0inC1) - bb * a.dot(p_C0inC1)) / det;
+      const float u = (aa * ray1.dot(p_C0inC1) - ab * a.dot(p_C0inC1)) / det;
       if (s <= 0.0f || u <= 0.0f) {
         continue;
       }
     }
-    matches.push_back({features[i]->id, Eigen::Vector2d(points1[i].x, points1[i].y), 1});
+    matches.push_back({features[i]->id, Eigen::Vector2d(points1[i].x, points1[i].y), index});
   }
   return matches;
 }

@@ -37,7 +37,7 @@ class StartupCalibration {
    * @param camera Camera model of the observations
    * @param rig Camera-IMU extrinsics
    */
-  StartupCalibration(const Camera& camera, const Rig& rig);
+  StartupCalibration(const Camera& camera, const Rig& rig, bool imu_time_exposures = false);
 
   // Add one IMU sample (camera clock)
   void AddImu(const ImuSample& sample);
@@ -51,7 +51,7 @@ class StartupCalibration {
    * @param offset1 Output sensor-1 offset [s] (zero for a camera with one sensor)
    * @return false if a sensor lacks rotation or data (offsets are then zero)
    */
-  bool EstimateSensorTimeOffsets(double* offset0, double* offset1) const;
+  bool EstimateSensorTimeOffsets(double* offset0, double* offset1, double prior0 = 0.0, double prior1 = 0.0) const;
 
   /**
    * @brief Accel-bias component along gravity, if the data start at rest (median track motion of the first second
@@ -77,6 +77,7 @@ class StartupCalibration {
 
   Camera camera_;
   Eigen::Matrix3d R_ItoC_;
+  bool imu_time_exposures_;
   std::vector<std::pair<double, Eigen::Vector3d>> gyro_;   // Gyro samples (camera clock)
   std::vector<std::pair<double, Eigen::Vector3d>> accel_;  // Accel samples (camera clock)
   std::map<int, Eigen::Vector3d> prev_rays_;               // Rays of the previous image by track id

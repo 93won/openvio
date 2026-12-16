@@ -65,7 +65,8 @@ const cv::Mat& LandmarkTracker::Patch(LandmarkPatch& patch) const {
 }
 
 void LandmarkTracker::FindLandmarks(const std::vector<PixelObservation>& predictions, const Eigen::Matrix3d& R_GtoC,
-                                    const cv::Mat& image, const FeatureTracker& tracker, Frame* frame) {
+                                    const cv::Mat& image, const FeatureTracker& tracker, Frame* frame,
+                                    const Eigen::Matrix3d* R_second) {
   std::set<int> tracked;
   for (const auto& feature : frame->features()) {
     tracked.insert(feature->id);
@@ -101,7 +102,8 @@ void LandmarkTracker::FindLandmarks(const std::vector<PixelObservation>& predict
 
     // Stored patch axes turned into this camera, on the tangent plane of the predicted ray
     const Eigen::Vector3d c = camera_.PixelToRay(uv).cast<double>().normalized();
-    Eigen::Vector3d e1 = R_GtoC * patch->second.e1_G;
+    const auto& rotation = R_second && camera_.SensorOf(c) != 0 ? *R_second : R_GtoC;
+    Eigen::Vector3d e1 = rotation * patch->second.e1_G;
     e1 -= e1.dot(c) * c;
     if (e1.norm() < 1e-6) {
       continue;
@@ -176,7 +178,8 @@ void LandmarkTracker::FindLandmarks(const std::vector<PixelObservation>& predict
 }
 
 void LandmarkTracker::UpdatePatches(const Frame& frame, const cv::Mat& image, const std::vector<int>& landmark_ids,
-                                    const std::vector<int>& updated_ids, const Eigen::Matrix3d& R_CtoG) {
+                                    const std::vector<int>& updated_ids, const Eigen::Matrix3d& R_CtoG,
+                                    const Eigen::Matrix3d* R_second) {
   std::map<int, std::shared_ptr<Feature>> features;
   for (const auto& feature : frame.features()) {
     features[feature->id] = feature;
@@ -210,7 +213,8 @@ void LandmarkTracker::UpdatePatches(const Frame& frame, const cv::Mat& image, co
     LandmarkPatch& patch = patches[id];
     patch.c = c;
     patch.e1 = east.normalized();
-    patch.e1_G = R_CtoG * east.normalized();
+    const auto& rotation = R_second && camera_.SensorOf(c) != 0 ? *R_second : R_CtoG;
+    patch.e1_G = rotation * east.normalized();
     patch.track_count = feature->second->track_count;
   }
   patches_.swap(patches);

@@ -30,6 +30,7 @@
 #include <deque>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -74,7 +75,8 @@ class OnlineOdometry {
                  StateCallback callback);
   ~OnlineOdometry();
 
-  bool stereo() const { return options_.IsStereo(); }
+  // The nodes take camera 0 and camera 1 (further cameras of the config get no image)
+  bool stereo() const { return options_.NumCameras() > 1; }
 
   void AddImu(const Stamp& stamp, const Eigen::Vector3d& gyro, const Eigen::Vector3d& accel);
   void AddImage(const Stamp& stamp, const cv::Mat& gray);   // Camera 0
@@ -94,8 +96,10 @@ class OnlineOdometry {
   };
 
   bool ReadyLocked() const;
+  using RightImages = std::map<int64_t, ImageEntry>;
+  RightImages::const_iterator RightImage() const;
   void Run();
-  void Process(const ImageEntry& entry, cv::Mat image1);
+  void Process(const ImageEntry& entry, cv::Mat image1, const std::vector<vio::Timestamp>& other_times);
 
   vio::VisualInertialOdometryOptions options_;
   std::unique_ptr<vio::VisualInertialOdometry> odometry_;  // Used by the worker only
@@ -108,8 +112,10 @@ class OnlineOdometry {
   std::condition_variable wake_;
   std::deque<ImuEntry> imu_;
   std::deque<ImageEntry> images_;
-  std::map<int64_t, cv::Mat> images1_;  // Camera-1 images by time stamp [ns]
+  RightImages images1_;  // Camera-1 images by time stamp [ns]
   int64_t latest_image1_ = INT64_MIN;
+  int64_t previous_image0_ = INT64_MIN;
+  double last_imu_time_ = -std::numeric_limits<double>::infinity();
   bool stop_ = false;
   std::thread worker_;
 };

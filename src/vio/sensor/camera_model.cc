@@ -15,6 +15,7 @@
 
 #include "vio/sensor/equirectangular_camera_model.h"
 #include "vio/sensor/fisheye_equidistant_camera_model.h"
+#include "vio/sensor/omnidirectional_radtan_camera_model.h"
 #include "vio/sensor/pinhole_radtan_camera_model.h"
 
 #include <stdexcept>

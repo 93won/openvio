@@ -48,6 +48,7 @@ build/bin/vio gui --dataset_path /data/EuRoC/MH_01_easy/mav0 --config_path confi
 | PanoAir | `/data/PanoAir/seqN/frame_sequences` | `config/panoair.yaml` |
 | EuRoC MAV | `/data/EuRoC/SEQ/mav0` | `config/euroc.yaml`, stereo `config/euroc_stereo.yaml` |
 | TUM-VI | `/data/TUM-VI/SEQ/mav0` | `config/tum_vi.yaml`, stereo `config/tum_vi_stereo.yaml` |
+| UrbanV2X | the folder written by `prepare_urbanv2x.py` | `config/urbanv2x.yaml` (seven cameras) |
 
 The trajectory is the IMU pose in TUM format (`time x y z qx qy qz qw`), one line per image after the initialization.
 Any config key can be overridden on the command line, e.g. `--estimator.max_landmarks=100`

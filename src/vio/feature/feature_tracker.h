@@ -58,8 +58,8 @@ struct FeatureTrackerOptions {
   int cluster_min_intensity = 250;          // > 0: only clusters whose features mostly see a pixel this bright in their
                                             // window (light sources) are removed
 
-  double stereo_max_epipolar_error = 2.0;   // Stereo: a camera-1 match may leave the epipolar plane of its camera-0
-                                            // ray by this much [px at the camera-1 image scale]
+  double stereo_max_epipolar_error = 2.0;   // Several cameras: a match in another camera may leave the epipolar
+                                            // plane of the feature's ray by this much [px at that camera's image scale]
 
   bool Check() const;
 };
@@ -85,7 +85,12 @@ struct RecoveredFeature {
 
 class FeatureTracker {
  public:
-  FeatureTracker(const FeatureTrackerOptions& options, const Camera& camera);
+  /**
+   * @param first_id Id of the first detected feature
+   * @param id_step Step between new ids (the trackers of a rig of several cameras share the ids: tracker m of M
+   *                starts at m and steps by M)
+   */
+  FeatureTracker(const FeatureTrackerOptions& options, const Camera& camera, int first_id = 0, int id_step = 1);
 
   /**
    * @brief Track the features of the previous frame into the frame and detect new ones
@@ -104,18 +109,21 @@ class FeatureTracker {
 
   void SetMaxFeatures(int max_features) { max_features_ = max_features; }
 
-  // Stereo rig: the second camera and its fixed pose relative to camera 0 (p_C1 = R_C0toC1 p_C0 + p_C0inC1)
-  void EnableStereo(const Camera& camera1, const Eigen::Matrix3d& R_C0toC1, const Eigen::Vector3d& p_C0inC1);
-
   /**
-   * @brief Camera-1 pixel of every feature of the frame: optical flow from the camera-0 image into the camera-1 image,
-   *        started at the pixel of the ray at infinity, kept when the flow returns to the camera-0 pixel, the match
-   *        lies on the epipolar plane of the baseline and the two rays meet in front of both cameras
+   * @brief Pixel of every feature of the frame in another camera of the rig: optical flow from this camera's image
+   *        into the other image, started at the pixel of the ray at infinity, kept when the flow returns to this
+   *        camera's pixel, the match lies on the epipolar plane of the baseline and the two rays meet in front of both
+   *        cameras
    * @param frame Current frame (after TrackFeatures, whose pyramid it uses)
-   * @param image1 Camera-1 image taken with the frame's image
-   * @return Observations with camera = 1
+   * @param image Image of the other camera taken with the frame's image
+   * @param index Index of the other camera in the rig
+   * @param camera The other camera
+   * @param R_to_other Rotation from this camera to the other (p_other = R_to_other p + p_in_other)
+   * @param p_in_other Center of this camera in the other camera's frame [m]
+   * @return Observations with camera = index
    */
-  std::vector<PixelObservation> MatchStereo(const Frame& frame, const cv::Mat& image1) const;
+  std::vector<PixelObservation> MatchCamera(const Frame& frame, const cv::Mat& image, int index, const Camera& camera,
+                                            const Eigen::Matrix3d& R_to_other, const Eigen::Vector3d& p_in_other) const;
 
   // Features of the previous frame lost by the last TrackFeatures(), by id
   const std::map<int, TrackLoss>& track_losses() const { return track_losses_; }
@@ -156,12 +164,8 @@ class FeatureTracker {
   std::vector<cv::Mat> prev_pyramid_;       // Optical flow pyramid of the last tracked image
   int prev_pyramid_index_ = -1;             // Its image index
 
-  bool stereo_ = false;                     // Stereo rig (EnableStereo)
-  Camera camera1_;
-  Eigen::Matrix3f R_C0toC1_ = Eigen::Matrix3f::Identity();
-  Eigen::Vector3f p_C0inC1_ = Eigen::Vector3f::Zero();
-
   int next_feature_id_;
+  int id_step_;
   std::map<int, TrackLoss> track_losses_;
 };
 

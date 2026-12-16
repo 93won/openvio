@@ -208,14 +208,7 @@ void Estimator::PropagateInterval(const ImuSample& start, const ImuSample& end, 
   v_fej_ = next.v;
 }
 
-bool Estimator::PropagateToImage(double t) {
-  // The image was exposed at t + t_d on the IMU clock
-  const double t_capture = t + rig_.time_offset;
-  if (t_capture <= time_) {
-    failure_ = "propagation not forward in time";
-    return false;
-  }
-
+bool Estimator::PropagateTo(double t_capture, Eigen::Vector3d* w_end) {
   // Transition and noise of the whole step, interval by interval
   const std::vector<ImuSample> samples = ImuSamplesOverInterval(imu_, time_, t_capture, true);
   Matrix15d Phi = Matrix15d::Identity();
@@ -235,7 +228,6 @@ bool Estimator::PropagateToImage(double t) {
   }
 
   // Covariance ([5]): the IMU rows and columns move with Phi, the rest stays; the rig time offsets are random walks
-  const int n = static_cast<int>(P_.rows());
   const Eigen::MatrixXd imu_rows = P_.topRows(15);
   P_.topRows(15) = Phi * imu_rows;
   P_.leftCols(15) = P_.topRows(15).transpose().eval();
@@ -244,31 +236,65 @@ bool Estimator::PropagateToImage(double t) {
   const double offset_walk = options_.time_offset_walk * options_.time_offset_walk * elapsed;
   P_(kTimeOffset, kTimeOffset) += offset_walk;
   P_(kSensorTimeOffset, kSensorTimeOffset) += offset_walk;
+  for (int camera = 1; CameraTimeSize() > 0 && camera <= static_cast<int>(other_cameras_.size()); ++camera) {
+    const int offset = kExtrinsic + CameraStates(camera) + CameraExtrinsicSize();
+    P_(offset, offset) += offset_walk;
+  }
+  if (options_.imu_time_exposures && offset_walk > 0.0) {
+    // The configured common clock walk is present in every absolute exposure offset.
+    std::vector<int> clocks{kTimeOffset, kSensorTimeOffset};
+    for (int k = 1; CameraTimeSize() > 0 && k <= static_cast<int>(other_cameras_.size()); ++k)
+      clocks.push_back(kExtrinsic + CameraStates(k) + CameraExtrinsicSize());
+    for (int i : clocks)
+      for (int j : clocks)
+        if (i != kTimeOffset || j != kTimeOffset) P_(i, j) += offset_walk;
+  }
   if ((P_.diagonal().array() < 0.0).any()) {
     failure_ = "negative covariance diagonal after propagation";
     return false;
   }
   time_ = t_capture;
+  *w_end = samples.back().gyro - bg_;
+  return true;
+}
 
-  // Clone of the IMU pose [theta, p] at the exposure ([5], [6]). An error dt_d of the time offset moves the exposed
-  // pose by [w dt_d, v dt_d] (body rate w; R_GtoI = Exp(-dtheta) R_GtoI_hat), so the clone error is J x with
-  // J = [I_6, 0, ..., (w; v) at the time offset, 0, ...]
-  Eigen::Matrix<double, 6, 1> J_offset;
-  J_offset << samples.back().gyro - bg_, v_;
-  const Eigen::MatrixXd JP = P_.topRows(6) + J_offset * P_.row(kTimeOffset);
-  const Eigen::Matrix<double, 6, 6> JPJt = JP.leftCols(6) + JP.col(kTimeOffset) * J_offset.transpose();
-  Eigen::MatrixXd augmented(n + 6, n + 6);  // every block is written below
+bool Estimator::PropagateToImage(double t, double clone_time) {
+  if (clone_time <= time_) {
+    failure_ = "propagation not forward in time";
+    return false;
+  }
+  Eigen::Vector3d w;
+  if (!PropagateTo(clone_time, &w)) {
+    return false;
+  }
+
+  const int n = static_cast<int>(P_.rows());
+  const int size = CloneSize();
+  Eigen::MatrixXd augmented(n + size, n + size);
   augmented.topLeftCorner(n, n) = P_;
-  augmented.block(n, 0, 6, n) = JP;
-  augmented.block(0, n, n, 6) = JP.transpose();
-  augmented.block(n, n, 6, 6) = 0.5 * (JPJt + JPJt.transpose());
+  if (options_.imu_time_exposures) {
+    // The clone time is fixed on the IMU clock. Its pose and velocity errors are copies of the IMU errors.
+    augmented.bottomLeftCorner(9, n) = P_.topRows<9>();
+    augmented.topRightCorner(n, 9) = P_.leftCols<9>();
+    augmented.bottomRightCorner<9, 9>() = P_.topLeftCorner<9, 9>();
+  } else {
+    // An exposure-time clone moves by [w, v] times an error in the primary camera time offset ([5], [6]).
+    Eigen::Matrix<double, 6, 1> J_offset;
+    J_offset << w, v_;
+    const Eigen::MatrixXd JP = P_.topRows(6) + J_offset * P_.row(kTimeOffset);
+    const Eigen::Matrix<double, 6, 6> JPJt = JP.leftCols(6) + JP.col(kTimeOffset) * J_offset.transpose();
+    augmented.block(n, 0, 6, n) = JP;
+    augmented.block(0, n, n, 6) = JP.transpose();
+    augmented.block(n, n, 6, 6) = 0.5 * (JPJt + JPJt.transpose());
+  }
   P_.swap(augmented);
-  clones_.push_back({t, t_capture, q_, p_, q_fej_, p_fej_, v_, n});
-  sensor_motion_.emplace_back();
+  clones_.push_back({t, clone_time, q_, p_, q_fej_, p_fej_, v_, v_fej_, n});
+  sensor_motion_.emplace_back(1 + other_cameras_.size() + (options_.imu_time_exposures ? 1 : 0));
   return true;
 }
 
 Eigen::Matrix3d Estimator::GyroRotation(double t0, double t1, Eigen::Vector3d& w_end) const {
+  if (options_.imu_time_exposures) return ExposureRotation(t0, t1 - t0, w_end);
   w_end.setZero();
   if (imu_.empty()) {
     return Eigen::Matrix3d::Identity();
@@ -298,30 +324,122 @@ Eigen::Matrix3d Estimator::GyroRotation(double t0, double t1, Eigen::Vector3d& w
   return (t1 >= t0) ? R : Eigen::Matrix3d(R.transpose());
 }
 
-const Estimator::SensorMotion& Estimator::SensorOneMotion(size_t c) const {
-  // Recomputed when the sensor time offset moved by more than 10 us (the rotation then changes by microradians)
-  SensorMotion& motion = sensor_motion_[c];
-  if (!(std::abs(motion.dt - rig_.sensor_time_offset) < 1e-5)) {
+Eigen::Matrix3d Estimator::ExposureRotation(double t0, double dt, Eigen::Vector3d& w_end,
+                                            Eigen::Matrix3d* d_rotation_d_bias) const {
+  w_end.setZero();
+  if (d_rotation_d_bias) d_rotation_d_bias->setZero();
+  if (imu_.empty()) return Eigen::Matrix3d::Identity();
+
+  // Integrate on the clone's relative clock. Adding the calibrated delay directly to a Unix timestamp
+  // would round away corrections below one timestamp ULP while leaving a nonzero clock Jacobian.
+  const auto lower = [&](double t) {
+    return std::lower_bound(imu_.begin(), imu_.end(), t, [t0](const ImuSample& s, double v) {
+      return s.timestamp - t0 < v;
+    });
+  };
+  const auto gyro_at = [&](double t, std::vector<ImuSample>::const_iterator it) -> Eigen::Vector3d {
+    if (it == imu_.begin()) return it->gyro;
+    if (it == imu_.end()) return imu_.back().gyro;
+    const ImuSample& prev = *(it - 1);
+    const double l = (t - (prev.timestamp - t0)) / (it->timestamp - prev.timestamp);
+    return (1.0 - l) * prev.gyro + l * it->gyro;
+  };
+  const double lo = std::min(0.0, dt);
+  const double hi = std::max(0.0, dt);
+  auto first = lower(lo);
+  const auto last = lower(hi);
+  const Eigen::Vector3d start_rate = gyro_at(lo, first) - bg_;
+  const Eigen::Vector3d end_rate = gyro_at(hi, last) - bg_;
+  w_end = dt >= 0.0 ? end_rate : start_rate;
+  if (dt == 0.0) return Eigen::Matrix3d::Identity();
+
+  Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
+  double start = lo;
+  Eigen::Vector3d rate = start_rate;
+  const auto integrate = [&](double end, const Eigen::Vector3d& next_rate) {
+    const double h = end - start;
+    const Eigen::Vector3d phi = 0.5 * h * (rate + next_rate);
+    const Eigen::Matrix3d step = ExpSO3(phi);
+    // The derivative of the integrated rotation vector w.r.t. its moving endpoint is the endpoint rate.
+    // Jr maps this vector derivative to the right angular tangent of the discrete rotation.
+    if (dt > 0.0 && end == hi) w_end = RightJacobianSO3(phi) * end_rate;
+    if (dt < 0.0 && start == lo) w_end = RightJacobianSO3(-phi) * start_rate;
+    if (d_rotation_d_bias) {
+      *d_rotation_d_bias = (step.transpose() * *d_rotation_d_bias - h * RightJacobianSO3(phi)).eval();
+    }
+    R = R * step;
+    start = end;
+    rate = next_rate;
+  };
+  if (first != imu_.end() && first->timestamp - t0 == lo) ++first;
+  for (; first != last; ++first) integrate(first->timestamp - t0, first->gyro - bg_);
+  integrate(hi, end_rate);
+  if (dt > 0.0) return R;
+  if (d_rotation_d_bias) *d_rotation_d_bias = (-R * *d_rotation_d_bias).eval();
+  return R.transpose();
+}
+
+const Estimator::SensorMotion& Estimator::MotionAfter(size_t c, int slot, double dt) const {
+  // Recomputed when the time offset moved by more than 10 us (the rotation then changes by microradians)
+  SensorMotion& motion = sensor_motion_[c][slot];
+  const bool reuse = options_.imu_time_exposures
+                         ? motion.dt == dt && motion.bias == bg_ && motion.imu_end == imu_.back().timestamp
+                         : std::abs(motion.dt - dt) < 1e-5;
+  if (!reuse) {
     const double t_front = clones_[c].t_capture;
-    motion.R_back_to_front = GyroRotation(t_front, t_front + rig_.sensor_time_offset, motion.w_back);
-    motion.dt = rig_.sensor_time_offset;
+    motion.dt = dt;
+    if (options_.imu_time_exposures) {
+      motion.R_back_to_front = ExposureRotation(t_front, dt, motion.w_back, &motion.d_rotation_d_bias);
+      motion.bias = bg_;
+      motion.imu_end = imu_.back().timestamp;
+    } else {
+      motion.R_back_to_front = GyroRotation(t_front, t_front + dt, motion.w_back);
+    }
   }
   return motion;
 }
 
-const Estimator::SensorMotion* Estimator::SensorPose(size_t c, const Eigen::Vector3d& ray, bool first_estimate,
-                                                     Eigen::Matrix3d& R_GtoI, Eigen::Vector3d& p_IinG) const {
+const Estimator::SensorMotion* Estimator::SensorPose(size_t c, int camera, const Eigen::Vector3d& ray,
+                                                     bool first_estimate, Eigen::Matrix3d& R_GtoI,
+                                                     Eigen::Vector3d& p_IinG, double* exposure_dt) const {
   const Clone& clone = clones_[c];
+  if (exposure_dt) {
+    *exposure_dt = 0.0;
+  }
   R_GtoI = jpl::ToRotation(first_estimate ? clone.q_fej : clone.q);
   p_IinG = first_estimate ? clone.p_fej : clone.p;
-  if (camera_.SensorOf(ray) == 0) {
-    return nullptr;
-  }
 
-  // Sensor 1: R_GtoI(1) = R_{I(1) <- I(0)} R_GtoI(0), p(1) = p(0) + v dt_1
-  const SensorMotion& motion = SensorOneMotion(c);
+  // Time from the clone (sensor-0 exposure of camera 0) to the exposure that saw the ray: sensor 1 of camera 0, or
+  // camera k >= 1 with the rig's time offset plus the time of its own image of this clone (a fixed offset of zero is
+  // an exposure with the clone)
+  double dt = 0.0;
+  int slot = camera;
+  if (camera == 0) {
+    if (camera_.SensorOf(ray) != 0) {
+      dt = rig_.sensor_time_offset;
+    } else if (options_.imu_time_exposures) {
+      slot = 1 + static_cast<int>(other_cameras_.size());
+    } else {
+      return nullptr;
+    }
+  } else {
+    dt = rig_.cameras[camera - 1].time_offset;
+    if (camera <= static_cast<int>(clone.camera_dt.size())) {
+      dt += clone.camera_dt[camera - 1];
+    }
+    if (!options_.imu_time_exposures && CameraTimeSize() == 0 && dt == 0.0) {
+      return nullptr;
+    }
+  }
+  if (options_.imu_time_exposures) dt += rig_.time_offset;
+
+  // Later exposure: R_GtoI(1) = R_{I(1) <- I(0)} R_GtoI(0), p(1) = p(0) + v dt
+  const SensorMotion& motion = MotionAfter(c, slot, dt);
   R_GtoI = motion.R_back_to_front.transpose() * R_GtoI;
-  p_IinG += clone.v * rig_.sensor_time_offset;
+  if (exposure_dt) {
+    *exposure_dt = dt;
+  }
+  p_IinG += (options_.imu_time_exposures && first_estimate ? clone.v_fej : clone.v) * dt;
   return &motion;
 }
 

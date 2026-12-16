@@ -43,6 +43,7 @@ add_subdirectory(thirdparty/spdlog EXCLUDE_FROM_ALL)
 # Library
 add_library(vio
   src/vio/estimators/estimator.cc
+  src/vio/estimators/gps_update.cc
   src/vio/estimators/imu_propagation.cc
   src/vio/estimators/initializer.cc
   src/vio/estimators/startup_calibration.cc
@@ -60,6 +61,7 @@ add_library(vio
   src/vio/sensor/equirectangular_camera_model.cc
   src/vio/sensor/fisheye_equidistant_camera_model.cc
   src/vio/sensor/imu_interval.cc
+  src/vio/sensor/omnidirectional_radtan_camera_model.cc
   src/vio/sensor/pinhole_radtan_camera_model.cc
 )
 target_include_directories(vio PUBLIC

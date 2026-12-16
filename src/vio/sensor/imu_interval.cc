@@ -59,7 +59,8 @@ std::vector<ImuSample> ImuSamplesOverInterval(const std::vector<ImuSample>& buff
     }
     break;
   }
-  if (extrapolate_end && !knots.empty() && knots.back().timestamp != t1) {
+  // If the last segment opened the interval, there is no next iteration to close it.
+  if (!knots.empty() && knots.back().timestamp != t1 && (extrapolate_end || t1 <= buffer.back().timestamp)) {
     knots.push_back(OnSegment(buffer[buffer.size() - 2], buffer.back(), t1));
   }
 
