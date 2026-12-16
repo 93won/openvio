@@ -1,0 +1,179 @@
+%YAML:1.0
+---
+# KITTI-360 (car): four cameras + the GPS/IMU unit. Cameras 0 and 1 are the rectified front cameras (image_00,
+# image_01), cameras 2 and 3 the left and right fisheye cameras (image_02, image_03). The camera and rig values are
+# the dataset's calibration, printed by scripts/python/prepare_kitti360.py --print_config. Every method value below
+# (feature_tracker, landmark_tracker, initializer, estimator) is copied unchanged from config/euroc_stereo.yaml; the
+# dataset gives no IMU noise, so the imu section is that of config/euroc_stereo.yaml too.
+
+camera:
+  model: PINHOLE_RADTAN
+  width: 1408
+  height: 376
+  params: [552.554261, 552.554261, 682.049453, 238.769549, 0.0, 0.0, 0.0, 0.0]   # fx fy cx cy k1 k2 p1 p2 (P_rect_00; the image is rectified)
+  polar_exclusion_ratio: 0.0    # image-height fraction excluded at the top and at the bottom
+  border_margin: 20             # margin at the image edges [px]
+  mask_rectangles: []           # excluded regions [x0, x1, y0, y1] as image fractions
+
+camera1:
+  model: PINHOLE_RADTAN
+  width: 1408
+  height: 376
+  params: [552.554261, 552.554261, 682.049453, 238.769549, 0.0, 0.0, 0.0, 0.0]   # fx fy cx cy k1 k2 p1 p2 (P_rect_01)
+  polar_exclusion_ratio: 0.0
+  border_margin: 20
+  mask_rectangles: []
+
+camera2:
+  model: OMNIDIRECTIONAL_RADTAN
+  width: 1400
+  height: 1400
+  params: [1336.3220825849971, 1335.7883350012958, 716.9432351012632, 705.7649830822158, 2.213404750785489, 0.01679823566011368, 1.6548773243373522, 0.00042223943394772046, 0.00042462134260997584]   # fx fy cx cy xi k1 k2 p1 p2 (image_02.yaml: gamma1 gamma2 u0 v0 xi k1 k2 p1 p2)
+  polar_exclusion_ratio: 0.0
+  border_margin: 20
+  # Outside the image circle (measured: lit x 0.24-0.76 at 5 % of the height, 0.17-0.83 at 10 %, 0.06-0.93 at 20 %,
+  # 0.01-0.98 at 30 %), and the car below 75 % of the height (roof rack, antennas, the car's shadow)
+  mask_rectangles:
+    - [0.0, 1.0, 0.0, 0.05]
+    - [0.0, 0.27, 0.05, 0.10]
+    - [0.73, 1.0, 0.05, 0.10]
+    - [0.0, 0.20, 0.10, 0.20]
+    - [0.80, 1.0, 0.10, 0.20]
+    - [0.0, 0.09, 0.20, 0.30]
+    - [0.90, 1.0, 0.20, 0.30]
+    - [0.0, 0.04, 0.30, 0.75]
+    - [0.96, 1.0, 0.30, 0.75]
+    - [0.0, 1.0, 0.75, 1.0]
+
+camera3:
+  model: OMNIDIRECTIONAL_RADTAN
+  width: 1400
+  height: 1400
+  params: [1485.4388981875156, 1484.9477411748708, 698.8831678403096, 698.1454188772306, 2.553513913248276, 0.049370396274089505, 4.506845547864531, 0.0013477698472982495, -0.0007034048261505528]   # fx fy cx cy xi k1 k2 p1 p2 (image_03.yaml)
+  polar_exclusion_ratio: 0.0
+  border_margin: 20
+  mask_rectangles:              # as camera 2
+    - [0.0, 1.0, 0.0, 0.05]
+    - [0.0, 0.27, 0.05, 0.10]
+    - [0.73, 1.0, 0.05, 0.10]
+    - [0.0, 0.20, 0.10, 0.20]
+    - [0.80, 1.0, 0.10, 0.20]
+    - [0.0, 0.09, 0.20, 0.30]
+    - [0.90, 1.0, 0.20, 0.30]
+    - [0.0, 0.04, 0.30, 0.75]
+    - [0.96, 1.0, 0.30, 0.75]
+    - [0.0, 1.0, 0.75, 1.0]
+
+imu:
+  gyro_noise: 1.6968e-04        # white noise [rad/s/sqrt(Hz)] (config/euroc_stereo.yaml; the dataset gives none)
+  accel_noise: 2.0e-3           # white noise [m/s^2/sqrt(Hz)]
+  gyro_walk: 1.9393e-05         # bias random walk [rad/s^2/sqrt(Hz)]
+  accel_walk: 3.0e-3            # bias random walk [m/s^3/sqrt(Hz)]
+  gravity_magnitude: 9.81       # [m/s^2]
+
+rig:
+  # camera to IMU: p_imu = R p_camera + t. The IMU frame is that of the raw GPS/IMU measurements (x forward, y left,
+  # z up); calib_cam_to_pose.txt uses x forward, y right, z down, and the front images are rectified:
+  # imu_from_camera<k> = diag(1, -1, -1) T_pose_from_camera<k> R_rect_0k^T (R_rect for cameras 0 and 1 only)
+  imu_from_camera:
+    - [0.0377930895, -0.1015785821, 0.9941095794, 1.5752681039]
+    - [-0.9992831900, -0.0019036266, 0.0377955381, -0.0043914093]
+    - [-0.0019471064, -0.9948254650, -0.1015785270, 0.6500000000]
+    - [0, 0, 0, 1]
+  imu_from_camera1:
+    - [0.0377929708, -0.1015790284, 0.9941093244, 1.5977241400]
+    - [-0.9992834046, -0.0019040148, 0.0377948793, -0.5981494900]
+    - [-0.0019463723, -0.9948259800, -0.1015777654, 0.6488433108]
+    - [0, 0, 0, 1]
+  imu_from_camera2:
+    - [0.9995185086, 0.0041276589, -0.0307524527, 0.7264036936]
+    - [0.0307926666, -0.0100608424, 0.9994751579, 0.1499658517]
+    - [0.0038160970, -0.9999408692, -0.0101830998, 1.0686400091]
+    - [0, 0, 0, 1]
+  imu_from_camera3:
+    - [-0.9996821702, 0.0005703407, -0.0252038325, 0.7016842127]
+    - [0.0252033830, -0.0007820814, -0.9996820384, -0.7463650950]
+    - [-0.0005898709, -0.9999995315, 0.0007674583, 1.0751978255]
+    - [0, 0, 0, 1]
+  clock_offset: 0.0             # t_imu = t_camera + clock_offset [s]; one clock
+
+feature_tracker:
+  max_features: 200             # feature target after the initialization (of every tracking camera)
+  quality_level: 0.01           # corner quality relative to the best corner
+  min_distance: 20.0            # minimum distance between features [px]
+  grid_cols: 12
+  grid_rows: 8
+  max_features_per_cell: 10     # longest tracks kept per cell
+  min_features_per_cell: 3      # k > 0: the cap per cell shares the feature target over the occupied cells, between k and max_features_per_cell
+  window_size: 21               # optical flow window [px] (also the match into another camera)
+  max_pyramid_level: 3
+  max_iterations: 30
+  epsilon: 0.01
+  max_forward_backward_error: 0.5   # track back to the previous image (and from the other camera back); drop points that miss by more [px] (0: off)
+  gain_compensation: 1          # 1: scale the previous image by the brightness ratio of the two images before the optical flow
+  rotation_iterations: 1000     # robust rotation check: samples of three rays
+  rotation_threshold_deg: 10.0  # robust rotation check: inlier angle [deg]
+  remove_light_clusters: 0
+  cluster_std_ratio: 0.25
+  cluster_min_intensity: 250    # > 0: only clusters whose features mostly see this intensity in their window (lights) are removed
+  stereo_max_epipolar_error: 2.0    # a match in another camera may leave the epipolar plane of the feature's ray by this much [px]
+
+landmark_tracker:
+  search_radius: 10.0           # search radius around the predicted pixel on the tangent plane [px at the image center scale]
+  min_ncc: 0.8                  # minimum normalized cross-correlation of the stored tangent-plane patch
+  patch_half_size: 12           # half size of the stored patch [px]
+  loss_reasons: 42              # search a landmark after the tracker lost it by (bit mask): 1 not found, 2 masked, 4 rotation outlier, 8 grid cap, 16 light cluster, 32 image border
+
+initializer:
+  window_time: 2.0              # seconds of data used by the initializer
+  excitation_accel_std: 1.5     # accel sample std separating still / excited [m/s^2]
+  max_still_disparity: 22.0     # mean pixel disparity separating still / moving [px]
+  rotation_compensated_disparity: 0   # 1: the disparity is measured after turning the first ray by the gyro (only translation counts as moving)
+  max_features: 50              # tracker feature target while initializing
+  refine_max_iterations: 50     # maximum-likelihood refinement iterations (0: no refinement)
+  num_poses: 6                  # poses spread over the window
+  min_rotation_deg: 10.0        # minimum summed gyro rotation over the window [deg]
+  covariance_scale_orientation: 10  # scale of the recovered state's covariance
+  covariance_scale_velocity: 1
+  covariance_scale_gyro_bias: 10
+  covariance_scale_accel_bias: 9
+  min_covariance_rcond: 1.0e-12     # covariance recovery threshold
+  gyro_bias_prior: [0.0, 0.0, 0.0]    # gyro bias linearization point
+  accel_bias_prior: [0.0, 0.0, 0.0]   # accel bias linearization point
+  pixel_sigma: 1.0              # pixel noise [px]
+  rest_accel_bias_sigma: 0.03   # sigma of the accel bias along gravity measured from a start at rest to the initialization [m/s^2] (0: off)
+
+estimator:
+  max_clones: 20                # window size
+  max_landmarks: 150            # full-window tracks kept as landmarks in the state (0: none)
+  landmark_max_linearity: 0.0   # a long track becomes a landmark only when its linearity index 4 sigma_d / d is at most this (0: no limit)
+  landmark_relinearize_ratio: 0.3   # remove a landmark when |rho/rho_first - 1| * rho^2/mean(rho^2) exceeds this (0: never)
+  landmark_max_gate_rejections: 2   # consecutive gate rejections that remove a landmark (others skip the measurement)
+  landmark_dormant_time: 5.0    # a landmark whose track is lost stays in the state this long and is searched again at its predicted pixel [s] (0: off)
+  pixel_sigma: 1.0              # pixel noise [px]
+  time_offset_sigma: 0.02       # prior sigma of the camera time offset estimated online [s] (0: fixed)
+  time_offset_walk: 0.0         # random walk of the time offset [s/sqrt(s)]
+  extrinsic_rotation_sigma: 0.0087    # prior sigma of the camera-IMU rotation estimated online [rad] (0 with the next: fixed)
+  extrinsic_translation_sigma: 0.01   # prior sigma of the camera-IMU translation estimated online [m]
+  camera_param_sigma: 0.0       # the pinhole model has no online parameters
+  camera_extrinsic_rotation_sigma: 0.0      # cameras 1, 2, ...: prior sigma of the rotation from camera 0 estimated online [rad] (0 with the next: fixed)
+  camera_extrinsic_translation_sigma: 0.0   # cameras 1, 2, ...: prior sigma of the translation from camera 0 estimated online [m]
+  camera_time_offset_sigma: 0.0   # cameras 1, 2, ...: prior sigma of the exposure time after camera 0 estimated online [s] (0: exposed with camera 0)
+  triangulation:
+    max_iterations: 5           # refinement: max accepted steps
+    initial_damping: 1.0e-3
+    max_damping: 1.0e10         # the refinement gives up at this damping
+    min_step: 1.0e-6            # converged step norm
+    min_relative_decrease: 1.0e-6   # converged relative cost decrease
+    damping_factor: 10.0
+    min_depth: 0.10             # min depth along the anchor ray [m]
+    max_depth: 1000000.0        # max depth along the anchor ray [m]
+    max_depth_baseline_ratio: 1000.0  # max distance / baseline ratio
+    max_condition_number: 1000000.0   # max condition number of the linear triangulation
+
+gps:
+  enabled: 0                    # 1: use the positions of gps_data.csv in the dataset folder (written by prepare_kitti360.py)
+  lever_arm: [0.0, 0.0, 0.0]    # antenna position in the IMU frame [m]; the positions are those of the GPS/IMU unit itself
+  max_alignment_heading_sigma: 0.01   # the alignment of the odometry frame with the GPS frame starts when the fit of the first positions gives the heading this well [rad]
+  gate: 1                       # chi-square gate (95 %) of every position; 0: every position is used
+  max_gate_rejections: 3        # positions rejected in a row that start the frame alignment again (0: never)
